@@ -173,44 +173,213 @@ def main():
                     st.markdown("<h1 style='text-align:center;'>🔒</h1><h4 style='text-align:center; color:gray;'>Acceso Dng.</h4>", unsafe_allow_html=True)
                     st.button("Bloqueado", key="b8", disabled=True, use_container_width=True)
 
-    # ==========================================
-    # MÓDULO 1: LOCALIZACIÓN / INMUEBLES
+   # ==========================================
+    # MÓDULO 1: LOCALIZACIÓN / INMUEBLES (BIM-LITE)
     # ==========================================
     elif st.session_state.current_page == "Localización":
-        st.title("🏢 Árbol de Localizaciones e Inmuebles")
-        st.markdown("---")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.subheader("1. Registrar Sede / Clínica")
-            with st.form("form_clinic", clear_on_submit=True):
-                clinic_name = st.text_input("Nombre de la Sede/Clínica *")
-                c_rif = st.text_input("RIF Institucional")
-                c_address = st.text_area("Dirección Comercial")
-                c_phone = st.text_input("Teléfono(s) de Contacto")
-                c_emails = st.text_area("Correos Electrónicos (máx 3, separados por coma)")
-                if st.form_submit_button("Guardar Sede") and clinic_name:
-                    db.add(models.Clinic(name=clinic_name.strip(), rif=c_rif.strip(), address=c_address.strip(), phone=c_phone.strip(), emails=c_emails.strip()))
-                    db.commit()
-                    st.rerun()
-        with col2:
-            st.subheader("2. Registrar Área / Localización")
-            clinicas = db.query(models.Clinic).all()
-            if clinicas:
-                opc_clinicas = {c.name: c.id for c in clinicas}
-                with st.form("form_location", clear_on_submit=True):
-                    sel_clinic = st.selectbox("Sede a la que pertenece *", list(opc_clinicas.keys()))
-                    loc_exist = db.query(models.Location).filter(models.Location.clinic_id == opc_clinicas[sel_clinic]).all()
-                    opc_padres = {"Ninguno (Nivel principal)": None}
-                    for loc in loc_exist: opc_padres[loc.name] = loc.id
-                    sel_parent = st.selectbox("Pertenece a (Sub-área):", list(opc_padres.keys()))
-                    loc_name = st.text_input("Nombre del Área *")
-                    if st.form_submit_button("Guardar Área") and loc_name:
-                        db.add(models.Location(clinic_id=opc_clinicas[sel_clinic], parent_id=opc_padres[sel_parent], name=loc_name.strip()))
+        import io # Importante para generar el archivo Excel en memoria
+        
+        if "selected_clinic_id" not in st.session_state:
+            st.session_state.selected_clinic_id = None
+
+        # --- PANTALLA 1: PORTAFOLIO DE SEDES ---
+        if st.session_state.selected_clinic_id is None:
+            st.title("🏢 Portafolio de Sedes")
+            st.markdown("---")
+            
+            with st.expander("➕ REGISTRAR NUEVA SEDE / CLÍNICA", expanded=False):
+                with st.form("form_clinic", clear_on_submit=True):
+                    col_c1, col_c2 = st.columns(2)
+                    c_code = col_c1.text_input("Código de Cliente")
+                    clinic_name = col_c2.text_input("Nombre de la Sede/Clínica *")
+                    c_rif = col_c1.text_input("RIF Institucional")
+                    c_address = col_c2.text_area("Dirección Comercial")
+                    
+                    st.markdown("##### Contactos Técnicos")
+                    ct1, ct2 = st.columns(2)
+                    c_tech1 = ct1.text_input("Contacto Técnico 1 (Nombre y Teléfono)")
+                    c_tech2 = ct2.text_input("Contacto Técnico 2 (Nombre y Teléfono)")
+                    
+                    st.markdown("##### Contactos Administrativos")
+                    ca1, ca2 = st.columns(2)
+                    c_admin1 = ca1.text_input("Contacto Administrativo 1 (Nombre y Teléfono)")
+                    c_admin2 = ca2.text_input("Contacto Administrativo 2 (Nombre y Teléfono)")
+                    
+                    if st.form_submit_button("Guardar Sede", type="primary") and clinic_name:
+                        db.add(models.Clinic(
+                            client_code=c_code.strip(), name=clinic_name.strip(), rif=c_rif.strip(), 
+                            address=c_address.strip(), tech_contact_1=c_tech1.strip(), tech_contact_2=c_tech2.strip(),
+                            admin_contact_1=c_admin1.strip(), admin_contact_2=c_admin2.strip()
+                        ))
                         db.commit()
                         st.rerun()
-        st.divider()
-        loc_data = db.query(models.Location).all()
-        if loc_data: st.dataframe(pd.DataFrame([{"ID": l.id, "Sede": l.clinic.name, "Área": l.name, "Depende de": l.parent_id if l.parent_id else "Principal"} for l in loc_data]), use_container_width=True, hide_index=True)
+
+            clinicas = db.query(models.Clinic).all()
+            if not clinicas:
+                st.info("No tienes sedes registradas. Agrega tu primera sede en el botón superior.")
+            else:
+                st.subheader("Selecciona una sede para configurar sus espacios:")
+                cols = st.columns(4)
+                for i, c in enumerate(clinicas):
+                    with cols[i % 4]:
+                        with st.container(border=True):
+                            st.markdown("<h1 style='text-align:center; font-size:50px;'>🏥</h1>", unsafe_allow_html=True)
+                            st.markdown(f"<h4 style='text-align:center; color:#1E3A8A;'>{c.name}</h4>", unsafe_allow_html=True)
+                            st.caption(f"<div style='text-align:center;'>Cód: {c.client_code}</div>", unsafe_allow_html=True)
+                            if st.button("Configurar Espacios", key=f"btn_c_{c.id}", use_container_width=True):
+                                st.session_state.selected_clinic_id = c.id
+                                st.rerun()
+
+        # --- PANTALLA 2: CONSTRUCTOR DE ESPACIOS (DRILL-DOWN) ---
+        else:
+            clinic = db.query(models.Clinic).get(st.session_state.selected_clinic_id)
+            if not clinic:
+                st.session_state.selected_clinic_id = None
+                st.rerun()
+                
+            col_back, col_title = st.columns([1, 4])
+            if col_back.button("⬅️ Volver al Portafolio"):
+                st.session_state.selected_clinic_id = None
+                st.rerun()
+                
+            st.title(f"🏥 {clinic.name}")
+            st.markdown("---")
+            
+            tab_estr, tab_det = st.tabs(["🏗️ Arquitectura y Zonas", "📝 Información Administrativa"])
+            
+            with tab_estr:
+                col_form, col_graph = st.columns([1, 2])
+                locs = db.query(models.Location).filter_by(clinic_id=clinic.id).all()
+                
+                # Función para el menú desplegable indentado
+                def build_tree_options(locations, parent_id=None, level=0):
+                    options = {}
+                    for loc in locations:
+                        if loc.parent_id == parent_id:
+                            indent = " " * level 
+                            prefix = "🏢" if level == 0 else "↳ 🚪"
+                            display_name = f"{indent}{prefix} {loc.name}"
+                            options[display_name] = loc.id
+                            options.update(build_tree_options(locations, loc.id, level + 1))
+                    return options
+
+                opc_padres = {"[ Nivel Principal / Crear Edificio o Torre ]": None}
+                opc_padres.update(build_tree_options(locs))
+
+                with col_form:
+                    st.markdown("#### 1. Constructor de Zonas")
+                    st.caption("Selecciona de qué lugar depende el nuevo espacio.")
+                    
+                    with st.form("form_loc", clear_on_submit=True):
+                        sel_parent = st.selectbox("Depende de (Ubicación Padre):", list(opc_padres.keys()))
+                        loc_name = st.text_input("Nombre del Nuevo Espacio *", placeholder="Ej: Piso 1, Consultorio 5...")
+                        if st.form_submit_button("➕ Agregar Espacio", type="primary"):
+                            if loc_name:
+                                db.add(models.Location(clinic_id=clinic.id, parent_id=opc_padres[sel_parent], name=loc_name.strip()))
+                                db.commit()
+                                st.rerun()
+                            else:
+                                st.error("Ingresa el nombre del espacio.")
+                                
+                    # --- ELIMINAR ESPACIO CON SEGURO ANTI-DESASTRES ---
+                    st.write("")
+                    with st.expander("🗑️ Eliminar un espacio (Corrección)"):
+                        if locs:
+                            with st.form("form_del_loc"):
+                                opc_borrar = {f"{'🏢' if not l.parent_id else '🚪'} {l.name}": l.id for l in locs}
+                                loc_to_del = st.selectbox("Selecciona el espacio a borrar:", list(opc_borrar.keys()))
+                                
+                                if st.form_submit_button("❌ Eliminar Espacio"):
+                                    id_borrar = opc_borrar[loc_to_del]
+                                    hijos = db.query(models.Location).filter_by(parent_id=id_borrar).first()
+                                    equipos_vinculados = db.query(models.Equipment).filter_by(location_id=id_borrar).first()
+                                    
+                                    if hijos:
+                                        st.error("⚠️ No puedes borrar este espacio porque tiene sub-áreas dentro. Borra las sub-áreas primero.")
+                                    elif equipos_vinculados:
+                                        st.error("⚠️ No puedes borrar este espacio porque tiene equipos vinculados. Mueve los equipos a otra área primero.")
+                                    else:
+                                        obj = db.query(models.Location).get(id_borrar)
+                                        db.delete(obj)
+                                        db.commit()
+                                        st.success("Espacio eliminado correctamente.")
+                                        st.rerun()
+                        else:
+                            st.info("No hay espacios creados aún.")
+
+                with col_graph:
+                    st.markdown("#### 2. Esquema Arquitectónico Automático")
+                    if not locs:
+                        st.info("Agrega tu primera Torre o Edificio en el panel de la izquierda para ver el esquema.")
+                    else:
+                        # DIAGRAMA VERTICAL (TD)
+                        mermaid_code = "graph TD;\n"
+                        mermaid_code += "    classDef root fill:#1E3A8A,stroke:#fff,stroke-width:2px,color:#fff;\n"
+                        mermaid_code += "    classDef node fill:#f0f2f6,stroke:#1E3A8A,stroke-width:1px,color:#000;\n"
+                        
+                        mermaid_code += f'    C{clinic.id}["🏥 {clinic.name}"]:::root;\n'
+                        
+                        for loc in locs:
+                            node_id = f"L{loc.id}"
+                            nombre_limpio = loc.name.replace('"', '').replace('(', '').replace(')', '')
+                            if not loc.parent_id:
+                                mermaid_code += f'    C{clinic.id} --> {node_id}["🏢 {nombre_limpio}"]:::node;\n'
+                            else:
+                                parent_id = f"L{loc.parent_id}"
+                                mermaid_code += f'    {parent_id} --> {node_id}["🚪 {nombre_limpio}"]:::node;\n'
+                                
+                        st.markdown(f"```mermaid\n{mermaid_code}\n```")
+                        
+                        # --- EXPORTAR A EXCEL (SECUENCIA ORDENADA) ---
+                        st.markdown("---")
+                        st.markdown("#### 📥 Exportar Inventario de Espacios")
+                        
+                        # Algoritmo de jerarquía exacta para el Excel
+                        def generate_excel_hierarchy(locations, parent_id=None, path=""):
+                            rows = []
+                            children = [l for l in locations if l.parent_id == parent_id]
+                            for loc in children:
+                                current_path = f"{path} ➔ {loc.name}" if path else loc.name
+                                rows.append({
+                                    "Nivel de Profundidad": current_path.count("➔") + 1,
+                                    "Nombre del Espacio": loc.name,
+                                    "Ruta Completa de Ubicación": current_path,
+                                    "Pertenece a": path if path else "Sede Principal"
+                                })
+                                rows.extend(generate_excel_hierarchy(locations, loc.id, current_path))
+                            return rows
+                            
+                        datos_excel = generate_excel_hierarchy(locs)
+                        if datos_excel:
+                            df_export = pd.DataFrame(datos_excel)
+                            
+                            # Usamos openpyxl para generar el archivo nativo .xlsx
+                            buffer = io.BytesIO()
+                            with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+                                df_export.to_excel(writer, index=False, sheet_name='Estructura BIM')
+                            
+                            st.download_button(
+                                label="📊 Descargar Estructura en Excel (.xlsx)",
+                                data=buffer.getvalue(),
+                                file_name=f"Estructura_{clinic.name.replace(' ', '_')}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True
+                            )
+
+            with tab_det:
+                st.markdown("#### Ficha Detallada de la Clínica")
+                c_d1, c_d2 = st.columns(2)
+                with c_d1:
+                    st.write(f"**Código de Cliente:** {clinic.client_code}")
+                    st.write(f"**RIF:** {clinic.rif}")
+                    st.write(f"**Dirección Oficial:** {clinic.address}")
+                with c_d2:
+                    st.markdown("**Área Técnica:**")
+                    st.write(f"- {clinic.tech_contact_1}")
+                    st.write(f"- {clinic.tech_contact_2}")
+                    st.markdown("**Área Administrativa (Pagos):**")
+                    st.write(f"- {clinic.admin_contact_1}")
+                    st.write(f"- {clinic.admin_contact_2}")
 
     # ==========================================
     # MÓDULO 2: EQUIPOS

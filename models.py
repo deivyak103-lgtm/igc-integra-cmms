@@ -7,15 +7,19 @@ from datetime import datetime
 class Clinic(Base):
     __tablename__ = 'clinics'
     id = Column(Integer, primary_key=True)
+    client_code = Column(String(50))                 # NUEVO: Código de Cliente
     name = Column(String(150), nullable=False)
     rif = Column(String(50))
     address = Column(String(255))
-    phone = Column(String(100))      # NUEVO: Teléfonos
-    emails = Column(String(255))     # NUEVO: Hasta 3 correos
+    phone = Column(String(100))      
+    emails = Column(String(255))     
+    tech_contact_1 = Column(String(150))             # NUEVO: Contacto Técnico 1
+    tech_contact_2 = Column(String(150))             # NUEVO: Contacto Técnico 2
+    admin_contact_1 = Column(String(150))            # NUEVO: Contacto Admin 1
+    admin_contact_2 = Column(String(150))            # NUEVO: Contacto Admin 2
     
     locations = relationship("Location", back_populates="clinic")
     equipment = relationship("Equipment", back_populates="clinic")
-    # (Línea problemática eliminada de aquí)
 
 # 2. ÁRBOL DE LOCALIZACIONES / INMUEBLES
 class Location(Base):
