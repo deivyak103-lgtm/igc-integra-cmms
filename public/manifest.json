@@ -1,0 +1,21 @@
+{
+  "short_name": "IGC Integra",
+  "name": "IGC Integra CMMS-ERP",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1b2631",
+  "theme_color": "#1a5276",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/vite.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/vite.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml"
+    }
+  ]
+}
