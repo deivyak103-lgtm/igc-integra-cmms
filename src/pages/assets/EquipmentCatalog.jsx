@@ -11,6 +11,8 @@ import { QRCodeSVG } from 'qrcode.react';
 import * as XLSX from 'xlsx';
 
 import CorporateLogo from '../../components/CorporateLogo';
+import DynamicCatalogSelect from '../../components/DynamicCatalogSelect';
+import { getMasterCatalogs, DEFAULT_CATALOGS } from '../../services/catalogsService';
 import LabelPrintCenter from './LabelPrintCenter';
 import {
   getEquipment,
@@ -144,6 +146,27 @@ export default function EquipmentCatalog({
   const [pestanaModulo, setPestanaModulo] = useState('CATALOGO_360'); // 'CATALOGO_360' | 'CENTRO_QR'
 
   const [equipos, setEquipos] = useState([]);
+  const [catalogos, setCatalogos] = useState(DEFAULT_CATALOGS);
+  const listaClasif1 = catalogos.clasificacion1Equipos || CLASIFICACIONES_1;
+  const listaClasif2 = catalogos.clasificacion2Equipos || CLASIFICACIONES_2;
+  const listaEstadosEq = catalogos.estadosEquipo || ESTADOS_EQUIPO;
+  const listaCriticidadesEq = catalogos.criticidadesEquipo || NIVELES_CRITICIDAD;
+  const listaUnidadesLectura = catalogos.unidadesLectura || ['Horas', 'PSI', 'inHg', '°C', 'Pa', 'Amp'];
+
+  useEffect(() => {
+    let activo = true;
+    getMasterCatalogs().then((res) => {
+      if (activo && res?.listas) setCatalogos(res.listas);
+    });
+    const onCatUpdate = (ev) => {
+      if (ev?.detail?.listas) setCatalogos(ev.detail.listas);
+    };
+    window.addEventListener('igc-catalogs-updated', onCatUpdate);
+    return () => {
+      activo = false;
+      window.removeEventListener('igc-catalogs-updated', onCatUpdate);
+    };
+  }, []);
   const [zonas, setZonas] = useState([]);
   const [ordenesTrabajo, setOrdenesTrabajo] = useState([]);
   const [planesPreventivos, setPlanesPreventivos] = useState([]);
@@ -535,7 +558,8 @@ export default function EquipmentCatalog({
       garantiaEstado: formEquipo.garantiaEstado,
       garantiaVencimiento: formEquipo.garantiaVencimiento,
       notasTecnicas: formEquipo.notasTecnicas.trim(),
-      manualUrl: formEquipo.manualUrl.trim()
+      manualUrl: formEquipo.manualUrl.trim(),
+      especificacionesExtra: Array.isArray(formEquipo.especificacionesExtra) ? formEquipo.especificacionesExtra.filter((x) => String(x.clave || "").trim() || String(x.valor || "").trim()).map((x) => ({ clave: String(x.clave || "").trim(), valor: String(x.valor || "").trim() })) : []
     };
 
     try {
@@ -1422,7 +1446,7 @@ export default function EquipmentCatalog({
               }}
             >
               <option value="TODAS">Todas las Clasificaciones 1</option>
-              {CLASIFICACIONES_1.map((c, idx) => (
+              {listaClasif1.map((c, idx) => (
                 <option key={idx} value={c}>
                   {c}
                 </option>
@@ -1951,6 +1975,13 @@ export default function EquipmentCatalog({
                         {equipoSeleccionado.especificaciones?.caudal || 'Estándar'}
                       </div>
                     </div>
+                    {Array.isArray(equipoSeleccionado.especificacionesExtra) &&
+                      equipoSeleccionado.especificacionesExtra.map((sp, i) => (
+                        <div key={i}>
+                          <span style={lblMP}>{sp.clave || 'Parámetro'}:</span>
+                          <div style={valMP}>{sp.valor || 'N/A'}</div>
+                        </div>
+                      ))}
                   </div>
                 </BloqueDesplegableMP>
 
@@ -2431,23 +2462,14 @@ export default function EquipmentCatalog({
                     </div>
                     <div>
                       <label style={labelFormStyle}>Unidad de Medida *</label>
-                      <select
+                      <DynamicCatalogSelect
+                        catalogKey="unidadesLectura"
                         value={formLecturaRapida.unidad}
-                        onChange={(e) =>
-                          setFormLecturaRapida({
-                            ...formLecturaRapida,
-                            unidad: e.target.value
-                          })
-                        }
-                        style={inputFormStyle}
-                      >
-                        <option value="Horas">Horas (Horómetro)</option>
-                        <option value="PSI">PSI (Presión)</option>
-                        <option value="inHg">inHg (Vacío Clínico)</option>
-                        <option value="°C">°C (Temperatura)</option>
-                        <option value="Pa">Pa (Presión Diferencial Sala)</option>
-                        <option value="Amp">Amperios (Corriente)</option>
-                      </select>
+                        onChange={(val) => setFormLecturaRapida({ ...formLecturaRapida, unidad: val })}
+                        options={listaUnidadesLectura}
+                        onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                        placeholder="Ej: Bar, kW, CFM, BTU/h..."
+                      />
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '8px' }}>
@@ -2473,7 +2495,7 @@ export default function EquipmentCatalog({
                     Selecciona el nuevo estado operativo del equipo:
                   </p>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '14px' }}>
-                    {ESTADOS_EQUIPO.map((est) => (
+                    {listaEstadosEq.map((est) => (
                       <button
                         key={est}
                         type="button"
@@ -2688,36 +2710,26 @@ export default function EquipmentCatalog({
 
                 <div>
                   <label style={labelFormStyle}>Clasificación 1 (Familia Principal) *</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="clasificacion1Equipos"
                     value={formEquipo.clasificacion1}
-                    onChange={(e) =>
-                      setFormEquipo({ ...formEquipo, clasificacion1: e.target.value })
-                    }
-                    style={inputFormStyle}
-                  >
-                    {CLASIFICACIONES_1.map((c, i) => (
-                      <option key={i} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormEquipo({ ...formEquipo, clasificacion1: val })}
+                    options={listaClasif1}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nueva familia (ej: Energía Solar)..."
+                  />
                 </div>
 
                 <div>
                   <label style={labelFormStyle}>Clasificación 2 (Subfamilia MP) *</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="clasificacion2Equipos"
                     value={formEquipo.clasificacion2}
-                    onChange={(e) =>
-                      setFormEquipo({ ...formEquipo, clasificacion2: e.target.value })
-                    }
-                    style={inputFormStyle}
-                  >
-                    {CLASIFICACIONES_2.map((c, i) => (
-                      <option key={i} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormEquipo({ ...formEquipo, clasificacion2: val })}
+                    options={listaClasif2}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nueva subfamilia (ej: Secador Frigorífico)..."
+                  />
                 </div>
 
                 <div>
@@ -2740,34 +2752,26 @@ export default function EquipmentCatalog({
 
                 <div>
                   <label style={labelFormStyle}>Estado Operativo</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="estadosEquipo"
                     value={formEquipo.estado}
-                    onChange={(e) => setFormEquipo({ ...formEquipo, estado: e.target.value })}
-                    style={inputFormStyle}
-                  >
-                    {ESTADOS_EQUIPO.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormEquipo({ ...formEquipo, estado: val })}
+                    options={listaEstadosEq}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nuevo estado operativo..."
+                  />
                 </div>
 
                 <div>
                   <label style={labelFormStyle}>Criticidad Norma NFPA 99</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="criticidadesEquipo"
                     value={formEquipo.criticidad}
-                    onChange={(e) =>
-                      setFormEquipo({ ...formEquipo, criticidad: e.target.value })
-                    }
-                    style={inputFormStyle}
-                  >
-                    {NIVELES_CRITICIDAD.map((cr) => (
-                      <option key={cr} value={cr}>
-                        {cr}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormEquipo({ ...formEquipo, criticidad: val })}
+                    options={listaCriticidadesEq}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nueva criticidad..."
+                  />
                 </div>
 
                 <div>
@@ -2862,6 +2866,97 @@ export default function EquipmentCatalog({
                     style={inputFormStyle}
                   />
                 </div>
+              </div>
+
+              <div
+                style={{
+                  backgroundColor: '#f8fafc',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '10px',
+                  padding: '12px',
+                  marginBottom: '16px'
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: '8px'
+                  }}
+                >
+                  <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#0f172a', textTransform: 'uppercase' }}>
+                    Parámetros Técnicos Adicionales (Personalizables)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFormEquipo({
+                        ...formEquipo,
+                        especificacionesExtra: [
+                          ...(formEquipo.especificacionesExtra || []),
+                          { clave: '', valor: '' }
+                        ]
+                      })
+                    }
+                    style={{
+                      padding: '5px 10px',
+                      backgroundColor: '#0284c7',
+                      color: '#ffffff',
+                      border: 'none',
+                      borderRadius: '6px',
+                      fontSize: '11px',
+                      fontWeight: '800',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    + Agregar Parámetro
+                  </button>
+                </div>
+                {(formEquipo.especificacionesExtra || []).length === 0 ? (
+                  <div style={{ fontSize: '11.5px', color: '#64748b' }}>
+                    Puedes agregar parámetros propios de este equipo (ej: Punto de Rocío, Flujo CFM, Corriente FLA, Tipo de Aceite).
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {(formEquipo.especificacionesExtra || []).map((item, idx) => (
+                      <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '8px' }}>
+                        <input
+                          type="text"
+                          placeholder="Nombre del parámetro (ej: Punto de Rocío)"
+                          value={item.clave || ''}
+                          onChange={(e) => {
+                            const copia = [...(formEquipo.especificacionesExtra || [])];
+                            copia[idx] = { ...copia[idx], clave: e.target.value };
+                            setFormEquipo({ ...formEquipo, especificacionesExtra: copia });
+                          }}
+                          style={inputFormStyle}
+                        />
+                        <input
+                          type="text"
+                          placeholder="Valor (ej: +3 °C / 45 CFM)"
+                          value={item.valor || ''}
+                          onChange={(e) => {
+                            const copia = [...(formEquipo.especificacionesExtra || [])];
+                            copia[idx] = { ...copia[idx], valor: e.target.value };
+                            setFormEquipo({ ...formEquipo, especificacionesExtra: copia });
+                          }}
+                          style={inputFormStyle}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const filt = (formEquipo.especificacionesExtra || []).filter((_, i) => i !== idx);
+                            setFormEquipo({ ...formEquipo, especificacionesExtra: filt });
+                          }}
+                          style={btnIconAction('#fee2e2', '#991b1b')}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>

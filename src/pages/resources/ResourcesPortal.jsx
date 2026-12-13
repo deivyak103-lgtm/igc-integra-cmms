@@ -9,6 +9,8 @@ import {
 } from 'firebase/firestore';
 import * as XLSX from 'xlsx';
 import CorporateLogo from '../../components/CorporateLogo';
+import DynamicCatalogSelect from '../../components/DynamicCatalogSelect';
+import { getMasterCatalogs, DEFAULT_CATALOGS } from '../../services/catalogsService';
 import { getTreasuryData, addTransaction } from '../../services/financeService';
 
 import {
@@ -105,6 +107,25 @@ export default function ResourcesPortal({
   registrarAuditoriaBorrado
 }) {
   // Navegación principal del Módulo 8: 'PROVEEDORES' | 'KARDEX' | 'CAPITAL_HUMANO'
+  const [catalogos, setCatalogos] = useState(DEFAULT_CATALOGS);
+  const listaRubrosProveedor = catalogos.rubrosProveedores || ESPECIALIDADES_PROVEEDOR;
+  const listaCategoriasKardex = catalogos.categoriasKardex || CATEGORIAS_REPUESTOS;
+
+  useEffect(() => {
+    let activo = true;
+    getMasterCatalogs().then((res) => {
+      if (activo && res?.listas) setCatalogos(res.listas);
+    });
+    const onCatUpdate = (ev) => {
+      if (ev?.detail?.listas) setCatalogos(ev.detail.listas);
+    };
+    window.addEventListener('igc-catalogs-updated', onCatUpdate);
+    return () => {
+      activo = false;
+      window.removeEventListener('igc-catalogs-updated', onCatUpdate);
+    };
+  }, []);
+
   const [pestanaActiva, setPestanaActiva] = useState('PROVEEDORES');
 
   const [inventario, setInventario] = useState([]);
@@ -2251,19 +2272,15 @@ export default function ResourcesPortal({
 
                 <div style={{ gridColumn: '1 / -1' }}>
                   <label style={labelFormStyle}>Especialidad / Rubro Técnico *</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="rubrosProveedores"
                     value={formProveedor.especialidad}
-                    onChange={(e) =>
-                      setFormProveedor({ ...formProveedor, especialidad: e.target.value })
-                    }
-                    style={inputFormStyle}
-                  >
-                    {ESPECIALIDADES_PROVEEDOR.map((esp, i) => (
-                      <option key={i} value={esp}>
-                        {esp}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => ((e) =>
+                      setFormProveedor({ ...formProveedor, especialidad: e.target.value }))({ target: { value: val } })}
+                    options={listaRubrosProveedor}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nuevo rubro o especialidad..."
+                  />
                 </div>
 
                 <div style={{ gridColumn: '1 / -1' }}>
@@ -2400,19 +2417,15 @@ export default function ResourcesPortal({
 
                 <div>
                   <label style={labelFormStyle}>Categoría</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="categoriasKardex"
                     value={formRepuesto.categoria}
-                    onChange={(e) =>
-                      setFormRepuesto({ ...formRepuesto, categoria: e.target.value })
-                    }
-                    style={inputFormStyle}
-                  >
-                    {CATEGORIAS_REPUESTOS.map((c, i) => (
-                      <option key={i} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => ((e) =>
+                      setFormRepuesto({ ...formRepuesto, categoria: e.target.value }))({ target: { value: val } })}
+                    options={listaCategoriasKardex}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nueva categoría de inventario..."
+                  />
                 </div>
 
                 <div>

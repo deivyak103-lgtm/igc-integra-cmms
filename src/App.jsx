@@ -21,6 +21,7 @@ import {
 } from 'firebase/firestore';
 
 import CorporateLogo from './components/CorporateLogo';
+import CatalogManagerModal from './components/CatalogManagerModal';
 import CorporateChat from './components/CorporateChat';
 import LoginPortal, { CEO_MASTER_EMAILS } from './pages/auth/LoginPortal';
 import ExecutiveDashboard from './pages/dashboard/ExecutiveDashboard';
@@ -39,6 +40,7 @@ import {
   Wind,
   ShoppingBag,
   Users,
+  Sliders,
   Download,
   LogOut,
   CheckCircle2,
@@ -345,6 +347,7 @@ export default function App() {
 
   // 4. Panel Exclusivo CEO: Usuarios, Solicitudes, Crear Directo y Bitácora de Auditoría
   const [modalUsuariosAbierto, setModalUsuariosAbierto] = useState(false);
+  const [modalCatalogosAbierto, setModalCatalogosAbierto] = useState(false);
   const [tabUsuarios, setTabUsuarios] = useState('DIRECTORIO');
   const [usuariosRegistrados, setUsuariosRegistrados] = useState([]);
   const [solicitudesPendientes, setSolicitudesPendientes] = useState([]);
@@ -703,7 +706,9 @@ export default function App() {
 
   const esRolFinanciero =
     usuarioEstaAprobado &&
-    (esCEO || ROLES_FINANCIEROS.includes(usuarioActivo?.rol));
+    (esCEO || ROLES_FINANCIEROS.includes(usuarioActivo?.rol)) ||
+    usuarioActivo?.rol === 'DIRECTOR_OPERACIONES' ||
+    usuarioActivo?.rol === 'COORDINADOR_SEDE';
 
   const esRolContable =
     usuarioEstaAprobado &&
@@ -2113,6 +2118,28 @@ export default function App() {
               <MessageSquare size={15} /> Chat Interno ({conteoMensajesChat})
             </button>
 
+            {(esCEO || ['DIRECTOR_OPERACIONES', 'COORDINADOR_SEDE'].includes(usuarioActivo?.rol)) && (
+              <button
+                onClick={() => setModalCatalogosAbierto(true)}
+                style={{
+                  padding: '8px 13px',
+                  backgroundColor: '#f8fafc',
+                  color: '#0f172a',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  fontWeight: '800',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+                title="Configuración Maestra de Catálogos Dinámicos"
+              >
+                <Sliders size={15} color="#0284c7" /> Catálogos
+              </button>
+            )}
+
             {esCEO && (
               <button
                 onClick={() => {
@@ -2268,6 +2295,11 @@ export default function App() {
       {/* ========================================================================
           MODAL EXCLUSIVO CEO: DIRECTORIO, SOLICITUDES, AUDITORÍA Y BACKUP JSON
          ======================================================================== */}
+      <CatalogManagerModal
+        abierto={modalCatalogosAbierto}
+        onCerrar={() => setModalCatalogosAbierto(false)}
+      />
+
       {modalUsuariosAbierto && esCEO && (
         <div
           className="no-print"

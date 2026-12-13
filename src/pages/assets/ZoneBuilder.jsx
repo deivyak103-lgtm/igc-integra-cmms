@@ -3,6 +3,8 @@ import * as XLSX from 'xlsx';
 import { db } from '../../config/firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import CorporateLogo from '../../components/CorporateLogo';
+import DynamicCatalogSelect from '../../components/DynamicCatalogSelect';
+import { getMasterCatalogs, DEFAULT_CATALOGS } from '../../services/catalogsService';
 import {
   getZones,
   createZone,
@@ -97,6 +99,24 @@ export default function ZoneBuilder({
   onSedesChange
 }) {
   const [zonas, setZonas] = useState([]);
+  const [catalogos, setCatalogos] = useState(DEFAULT_CATALOGS);
+  const listaSectoresCliente = catalogos.tiposClienteSede || DEFAULT_CATALOGS.tiposClienteSede;
+  const listaTiposLocalizacion = catalogos.tiposLocalizacion || DEFAULT_CATALOGS.tiposLocalizacion;
+
+  useEffect(() => {
+    let activo = true;
+    getMasterCatalogs().then((res) => {
+      if (activo && res?.listas) setCatalogos(res.listas);
+    });
+    const onCatUpdate = (ev) => {
+      if (ev?.detail?.listas) setCatalogos(ev.detail.listas);
+    };
+    window.addEventListener('igc-catalogs-updated', onCatUpdate);
+    return () => {
+      activo = false;
+      window.removeEventListener('igc-catalogs-updated', onCatUpdate);
+    };
+  }, []);
   const [cargando, setCargando] = useState(true);
   const [busqueda, setBusqueda] = useState('');
   const [notificacion, setNotificacion] = useState('');
@@ -303,7 +323,15 @@ export default function ZoneBuilder({
   };
 
   const esFormularioSedePrincipal =
-    !formZona.parentId || formZona.parentId === 'ROOT' || formZona.tipo === 'SEDE';
+    !formZona.parentId ||
+    formZona.parentId === 'ROOT' ||
+    formZona.tipo === 'SEDE' ||
+    String(formZona.tipo || '').toUpperCase().includes('SEDE PRINCIPAL');
+
+  const esPerfilClinico = (() => {
+    const sec = String(formZona.sectorCliente || 'Clínico / Hospitalario (NFPA 99)').toLowerCase();
+    return sec.includes('clínic') || sec.includes('clinic') || sec.includes('hospital') || sec.includes('nfpa') || sec.includes('salud');
+  })();
 
   const guardarLocalizacion = async (e) => {
     e.preventDefault();
@@ -312,12 +340,7 @@ export default function ZoneBuilder({
       return;
     }
 
-    if (esFormularioSedePrincipal && !formZona.rifCliente.trim()) {
-      alert(
-        'Al registrar una Sede Principal / Cliente, indica el RIF Fiscal para que se autocompleten tus Presupuestos e Informes.'
-      );
-      return;
-    }
+    // RIF opcional para permitir clientes residenciales, condominios o prospectos tempranos
 
     const payload = {
       ...formZona,
@@ -331,6 +354,12 @@ export default function ZoneBuilder({
       telefonoCliente: esFormularioSedePrincipal ? formZona.telefonoCliente.trim() : '',
       emailCliente: esFormularioSedePrincipal ? formZona.emailCliente.trim().toLowerCase() : '',
       atencionContacto: esFormularioSedePrincipal ? formZona.atencionContacto.trim() : '',
+      sectorCliente: formZona.sectorCliente || 'Clínico / Hospitalario (NFPA 99)',
+      categoriaNFPA99: esPerfilClinico ? formZona.categoriaNFPA99 : 'No Aplica (Sector No Clínico)',
+      tipoPintura: esPerfilClinico ? formZona.tipoPintura : 'Estándar / No Aplica',
+      tipoPiso: esPerfilClinico ? formZona.tipoPiso : 'Estándar / No Aplica',
+      presionSala: esPerfilClinico ? formZona.presionSala : 'No Aplica',
+      gasesMedicinales: esPerfilClinico ? (formZona.gasesMedicinales || []) : [],
       areaM2: formZona.areaM2 !== '' ? Number(formZona.areaM2) : 0
     };
 
@@ -1811,17 +1840,26 @@ export default function ZoneBuilder({
 
                 <div>
                   <label style={labelFormStyle}>Nivel / Tipo de Registro</label>
-                  <select
+                  <DynamicCatalogSelect
+                    catalogKey="tiposLocalizacion"
                     value={formZona.tipo}
-                    onChange={(e) => setFormZona({ ...formZona, tipo: e.target.value })}
-                    style={inputFormStyle}
-                  >
-                    {TIPOS_LOCALIZACION.map((t) => (
-                      <option key={t.valor} value={t.valor}>
-                        {t.etiqueta}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormZona({ ...formZona, tipo: val })}
+                    options={listaTiposLocalizacion}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Nuevo tipo de espacio (ej: Azotea / Galpón)..."
+                  />
+                </div>
+
+                <div>
+                  <label style={labelFormStyle}>Sector / Perfil del Cliente</label>
+                  <DynamicCatalogSelect
+                    catalogKey="tiposClienteSede"
+                    value={formZona.sectorCliente}
+                    onChange={(val) => setFormZona({ ...formZona, sectorCliente: val })}
+                    options={listaSectoresCliente}
+                    onCatalogUpdated={(cat) => cat?.listas && setCatalogos(cat.listas)}
+                    placeholder="Ej: Industrial / Condominio / Comercial..."
+                  />
                 </div>
 
                 <div>
@@ -1898,7 +1936,7 @@ export default function ZoneBuilder({
                       <label style={labelFormStyle}>RIF Fiscal del Cliente *</label>
                       <input
                         type="text"
-                        required={esFormularioSedePrincipal}
+                        required={false}
                         placeholder="Ej: J 00107494-5"
                         value={formZona.rifCliente}
                         onChange={(e) =>
@@ -1912,7 +1950,7 @@ export default function ZoneBuilder({
                       <label style={labelFormStyle}>Persona Contacto / Atención (At´n:) *</label>
                       <input
                         type="text"
-                        required={esFormularioSedePrincipal}
+                        required={false}
                         placeholder="Ej: Ing. Eddy Perez"
                         value={formZona.atencionContacto}
                         onChange={(e) =>
@@ -1950,7 +1988,7 @@ export default function ZoneBuilder({
                       <label style={labelFormStyle}>Dirección Fiscal Completa *</label>
                       <input
                         type="text"
-                        required={esFormularioSedePrincipal}
+                        required={false}
                         value={formZona.direccionFiscal}
                         onChange={(e) =>
                           setFormZona({ ...formZona, direccionFiscal: e.target.value })
@@ -1962,7 +2000,9 @@ export default function ZoneBuilder({
                 </div>
               )}
 
-              <div
+              {esPerfilClinico ? (
+                <>
+                  <div
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
@@ -2082,6 +2122,47 @@ export default function ZoneBuilder({
                   })}
                 </div>
               </div>
+
+              
+                </>
+              ) : (
+                <div
+                  style={{
+                    backgroundColor: '#f8fafc',
+                    border: '1px solid #cbd5e1',
+                    borderRadius: '10px',
+                    padding: '14px',
+                    marginBottom: '16px',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                    gap: '12px'
+                  }}
+                >
+                  <div style={{ gridColumn: '1 / -1', fontSize: '11.5px', color: '#0369a1', fontWeight: '700' }}>
+                    Perfil "{formZona.sectorCliente}" activo: campos hospitalarios NFPA 99 (gases medicinales, presión diferencial y pisos clínicos) ocultos automáticamente.
+                  </div>
+                  <div>
+                    <label style={labelFormStyle}>Área / Superficie en m² (Opcional)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={formZona.areaM2}
+                      onChange={(e) => setFormZona({ ...formZona, areaM2: e.target.value })}
+                      style={inputFormStyle}
+                    />
+                  </div>
+                  <div>
+                    <label style={labelFormStyle}>Observaciones Técnicas / Alcance</label>
+                    <input
+                      type="text"
+                      placeholder="Ej: Torres A y B, cuarto de bombas, juntas..."
+                      value={formZona.observaciones}
+                      onChange={(e) => setFormZona({ ...formZona, observaciones: e.target.value })}
+                      style={inputFormStyle}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
                 <button
