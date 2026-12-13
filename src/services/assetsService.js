@@ -15,44 +15,15 @@ const STORAGE_KEYS = {
   DELETED_EQUIPMENT: 'igc_deleted_equipment_ids'
 };
 
+// Purga preventiva de claves legacy de usuarios/contraseñas en localStorage (Zero-Trust)
 export const syncCorporateCEOEmail = () => {
   try {
-    const usuarios = JSON.parse(localStorage.getItem('igc_usuarios_registrados') || '[]');
-    const correoRealCEO = 'deivy.melendez@igcintegra.com';
-
-    const perfilRealCEO = {
-      id: 'ceo-deivy-melendez-oficial',
-      nombre: 'Ing. Deivy Meléndez',
-      cedula: 'V-22603000',
-      fechaNacimiento: '1993-09-21',
-      sexo: 'Masculino',
-      direccion: 'Caracas, Distrito Capital',
-      telefono: '+58 412-0000000',
-      email: correoRealCEO,
-      password: '2026',
-      cargo: 'Presidente / CEO',
-      especialidad: 'Ingeniería Civil y Hospitalaria NFPA 99',
-      rol: 'CEO',
-      estado: 'ACTIVO',
-      sedeAsignada: 'TODAS'
-    };
-
-    const existe =
-      Array.isArray(usuarios) &&
-      usuarios.some((u) => u.email && u.email.toLowerCase() === correoRealCEO);
-
-    if (!existe && Array.isArray(usuarios)) {
-      usuarios.unshift(perfilRealCEO);
-      localStorage.setItem('igc_usuarios_registrados', JSON.stringify(usuarios));
-    }
-
-    const sesion = JSON.parse(localStorage.getItem('igc_session_user') || 'null');
-    if (sesion && (sesion.rol === 'CEO' || sesion.email === 'presidencia@igcintegra.com')) {
-      sesion.emailCorporativo = correoRealCEO;
-      localStorage.setItem('igc_session_user', JSON.stringify(sesion));
-    }
-  } catch (e) {
-    console.warn('Error sincronizando correo corporativo CEO:', e);
+    localStorage.removeItem('igc_session_user');
+    localStorage.removeItem('igc_usuarios_registrados');
+    localStorage.removeItem('igc_solicitudes_acceso');
+    localStorage.removeItem('igc_ceo_custom_password');
+  } catch {
+    // Ignorar errores de entorno sin localStorage
   }
 };
 

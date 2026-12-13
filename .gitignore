@@ -4,3 +4,5 @@ build/
 .env
 .env.*
 AUDITORIA_IGC_CMMS.txt
+
+dist.zip

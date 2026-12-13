@@ -16,8 +16,6 @@ const STORAGE_KEYS = {
   TRANSACCIONES: 'igc_transactions_cache_v2',
   CATALOGO_APU: 'igc_master_catalog_v3',
   CORP_DOCS: 'igc_corporate_docs_cache_v1',
-  USUARIOS: 'igc_usuarios_registrados',
-  SESION: 'igc_session_user',
   KARDEX: 'igc_kardex_cache_v1',
   KARDEX_V2: 'igc_kardex_inventory_v2',
   DELETED_BUDGETS: 'igc_deleted_budgets_ids',
@@ -49,112 +47,49 @@ const agregarASetEliminados = (key, ids = []) => {
 };
 
 // ============================================================================
-// 1. GESTIÓN DE FIRMAS DIGITALES Y PERMISOS DE FIRMA POR USUARIO
+// 1. GESTIÓN DE FIRMAS DIGITALES Y PERMISOS DE FIRMA POR USUARIO (FIRESTORE ZERO-TRUST)
 // ============================================================================
+const CEO_MASTER_EMAILS = ['deivy.melendez@igcintegra.com', 'admin@igcintegra.com'];
+
 export const getAuthorizedSigners = async () => {
   let usuarios = [];
   try {
     const snap = await getDocs(collection(db, 'igc_usuarios'));
-    snap.forEach((d) => usuarios.push({ ...d.data(), id: d.id }));
+    snap.forEach((d) => {
+      const raw = d.data() || {};
+      const { password: _discardPassword, ...perfilLimpio } = raw;
+      if (perfilLimpio.aprobado !== false && perfilLimpio.estado !== 'SUSPENDIDO') {
+        usuarios.push({ ...perfilLimpio, id: d.id });
+      }
+    });
   } catch (e) {
-    console.warn('Leyendo firmantes desde almacenamiento local:', e);
+    console.warn('No fue posible consultar firmantes en Firestore:', e);
   }
 
-  const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.USUARIOS) || '[]');
-  if (Array.isArray(locales)) {
-    locales.forEach((uLoc) => {
-      const idx = usuarios.findIndex(
-        (u) => u.id === uLoc.id || (u.email && u.email.toLowerCase() === uLoc.email?.toLowerCase())
-      );
-      if (idx >= 0) {
-        usuarios[idx] = { ...usuarios[idx], ...uLoc };
-      } else {
-        usuarios.push(uLoc);
-      }
-    });
-  }
-
-  const correoCEO = 'deivy.melendez@igcintegra.com';
-  const existeCEO = usuarios.some(
-    (u) =>
-      u.email?.toLowerCase() === correoCEO ||
-      u.email?.toLowerCase() === 'presidencia@igcintegra.com'
-  );
-
-  if (!existeCEO) {
-    usuarios.unshift({
-      id: 'ceo-deivy-melendez-oficial',
-      nombre: 'Ing. Deivy Meléndez',
-      cedula: 'V-22603000',
-      cargo: 'Presidente / CEO',
-      especialidad: 'Ingeniería Civil y Hospitalaria NFPA 99',
-      email: correoCEO,
-      rol: 'CEO',
-      permisoFirma: true,
-      firmaImagenBase64: localStorage.getItem('igc_firma_ceo_base64') || ''
-    });
-  } else {
-    usuarios = usuarios.map((u) => {
-      const esCEO =
-        u.rol === 'CEO' ||
-        u.email?.toLowerCase() === correoCEO ||
-        u.email?.toLowerCase() === 'presidencia@igcintegra.com';
-      if (esCEO) {
-        return {
-          ...u,
-          permisoFirma: true,
-          firmaImagenBase64:
-            u.firmaImagenBase64 || localStorage.getItem('igc_firma_ceo_base64') || ''
-        };
-      }
+  usuarios = usuarios.map((u) => {
+    const emailLower = (u.email || '').toLowerCase();
+    const esCuentaCEO = u.rol === 'CEO' || CEO_MASTER_EMAILS.includes(emailLower);
+    if (esCuentaCEO) {
       return {
         ...u,
-        permisoFirma: Boolean(u.permisoFirma)
+        permisoFirma: true,
+        firmaImagenBase64:
+          u.firmaImagenBase64 || localStorage.getItem('igc_firma_ceo_base64') || ''
       };
-    });
-  }
+    }
+    return {
+      ...u,
+      permisoFirma: Boolean(u.permisoFirma)
+    };
+  });
 
-  localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(usuarios));
   return usuarios;
 };
 
 export const saveUserSignature = async (userId, userEmail, firmaImagenBase64) => {
-  const usuarios = await getAuthorizedSigners();
-  const actualizados = usuarios.map((u) => {
-    const coincide =
-      u.id === userId ||
-      (userEmail && u.email?.toLowerCase() === userEmail.toLowerCase());
-    if (coincide) {
-      if (
-        u.rol === 'CEO' ||
-        u.email?.toLowerCase() === 'deivy.melendez@igcintegra.com' ||
-        u.email?.toLowerCase() === 'presidencia@igcintegra.com'
-      ) {
-        localStorage.setItem('igc_firma_ceo_base64', firmaImagenBase64 || '');
-      }
-      return {
-        ...u,
-        firmaImagenBase64: firmaImagenBase64 || '',
-        fechaActualizacionFirma: new Date().toISOString()
-      };
-    }
-    return u;
-  });
-
-  localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(actualizados));
-
-  try {
-    const sesion = JSON.parse(localStorage.getItem(STORAGE_KEYS.SESION) || 'null');
-    if (
-      sesion &&
-      (sesion.id === userId ||
-        (userEmail && sesion.email?.toLowerCase() === userEmail.toLowerCase()))
-    ) {
-      sesion.firmaImagenBase64 = firmaImagenBase64 || '';
-      localStorage.setItem(STORAGE_KEYS.SESION, JSON.stringify(sesion));
-    }
-  } catch (e) {
-    console.warn(e);
+  const emailLower = (userEmail || '').toLowerCase();
+  if (CEO_MASTER_EMAILS.includes(emailLower)) {
+    localStorage.setItem('igc_firma_ceo_base64', firmaImagenBase64 || '');
   }
 
   try {
@@ -169,42 +104,29 @@ export const saveUserSignature = async (userId, userEmail, firmaImagenBase64) =>
       );
     }
   } catch (err) {
-    console.warn('Firma guardada en almacenamiento local:', err);
+    console.warn('Error actualizando firma digital en Firestore:', err);
   }
 
-  return actualizados;
+  return getAuthorizedSigners();
 };
 
 export const toggleUserSignaturePermission = async (userId, userEmail, permitir) => {
-  const usuarios = await getAuthorizedSigners();
-  const actualizados = usuarios.map((u) => {
-    const coincide =
-      u.id === userId ||
-      (userEmail && u.email?.toLowerCase() === userEmail.toLowerCase());
-    if (coincide) {
-      if (u.rol === 'CEO' || u.email?.toLowerCase() === 'deivy.melendez@igcintegra.com') {
-        return { ...u, permisoFirma: true };
-      }
-      return { ...u, permisoFirma: Boolean(permitir) };
-    }
-    return u;
-  });
-
-  localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(actualizados));
+  const emailLower = (userEmail || '').toLowerCase();
+  const permisoFinal = CEO_MASTER_EMAILS.includes(emailLower) ? true : Boolean(permitir);
 
   try {
     if (userId) {
       await setDoc(
         doc(db, 'igc_usuarios', userId),
-        { permisoFirma: Boolean(permitir) },
+        { permisoFirma: permisoFinal },
         { merge: true }
       );
     }
   } catch (err) {
-    console.warn('Permiso de firma actualizado localmente:', err);
+    console.warn('Error actualizando permiso de firma en Firestore:', err);
   }
 
-  return actualizados;
+  return getAuthorizedSigners();
 };
 
 // ============================================================================
@@ -646,7 +568,7 @@ export const INITIAL_MASTER_CATALOG_SEED = [
     subCapitulo: 'FABRICACION DE IDENTIFICACION NUMERICO DE PISOS EN ACERO INOXIDABLE',
     tituloPartida: 'SUMINISTRO DE MATERIAL',
     descripcion:
-      'SUMINISTRO DE LÀMINAS DE ACERO INOXIDABLE CAL 20 PARA IDENTIFICACÒN NUMÈRICA DE PISO DEL 1 AL 10 , PB , S1 ,S2Y S3',
+      'SUMINISTRO DE LÁMINAS DE ACERO INOXIDABLE CAL 20 PARA IDENTIFICACIÓN NUMÉRICA DE PISO DEL 1 AL 10 , PB , S1 ,S2Y S3',
     incluye:
       'CORTE LASER , DOBLEZ Y ARMADO DE FAJAS PARA LETRAS DE DIMENSIONES DE 58 CM DE ALTO POR 05 CM DE ANCHO',
     unidad: 'UND',

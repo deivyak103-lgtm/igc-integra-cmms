@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
-import { db } from '../../config/firebase';
-import { collection, addDoc, getDocs, query, where } from 'firebase/firestore';
+import { auth, db } from '../../config/firebase';
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail
+} from 'firebase/auth';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import CorporateLogo from '../../components/CorporateLogo';
 import {
   ShieldCheck,
@@ -20,28 +25,14 @@ import {
   Users,
   Eye,
   EyeOff,
-  Smartphone
+  Smartphone,
+  KeyRound
 } from 'lucide-react';
 
-// Credenciales Maestras CEO unificadas en deivy.melendez@igcintegra.com
-const INTERNAL_CEO_ACCOUNT = {
-  id: 'ceo-deivy-melendez-oficial',
-  nombre: 'Ing. Deivy Meléndez',
-  cedula: 'V-22603000',
-  fechaNacimiento: '1993-09-21',
-  sexo: 'Masculino',
-  direccion: 'Caracas, Distrito Capital',
-  telefono: '+58 412-0000000',
-  email: 'deivy.melendez@igcintegra.com',
-  emailCorporativo: 'deivy.melendez@igcintegra.com',
-  passwordDefault: '2026',
-  cargo: 'Presidente / CEO',
-  especialidad: 'Ingeniería Civil y Hospitalaria NFPA 99',
-  rol: 'CEO',
-  estado: 'ACTIVO',
-  sedeAsignada: 'TODAS',
-  permisoFirma: true
-};
+export const CEO_MASTER_EMAILS = [
+  'deivy.melendez@igcintegra.com',
+  'admin@igcintegra.com'
+];
 
 const ESPECIALIDADES_INICIALES = [
   'Ingeniería Hospitalaria (NFPA 99)',
@@ -52,8 +43,33 @@ const ESPECIALIDADES_INICIALES = [
   'Potencia Eléctrica y Plantas de Emergencia',
   'Sistemas Hidroneumáticos y Bombas',
   'Administración, Finanzas y Tributos SENIAT',
+  'Contaduría Pública y Auditoría Fiscal',
   'Supervisión General de Operaciones'
 ];
+
+const traducirErrorFirebaseAuth = (error) => {
+  const code = error?.code || '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Correo corporativo o contraseña incorrectos. Verifica tus credenciales en Firebase Authentication.';
+    case 'auth/invalid-email':
+      return 'El formato del correo electrónico ingresado no es válido.';
+    case 'auth/email-already-in-use':
+      return 'Este correo electrónico ya posee una cuenta registrada. Inicia sesión o recupera tu contraseña.';
+    case 'auth/weak-password':
+      return 'La contraseña debe tener al menos 6 caracteres de seguridad.';
+    case 'auth/user-disabled':
+      return 'Esta cuenta ha sido inhabilitada por Presidencia.';
+    case 'auth/too-many-requests':
+      return 'Demasiados intentos consecutivos. Espera unos minutos antes de volver a intentar.';
+    case 'auth/network-request-failed':
+      return 'Error de conexión de red al contactar Firebase Authentication.';
+    default:
+      return 'No fue posible completar la operación de autenticación. Intenta nuevamente.';
+  }
+};
 
 export default function LoginPortal({ onLoginSuccess }) {
   const [modoVista, setModoVista] = useState('LOGIN'); // 'LOGIN' | 'REGISTRO'
@@ -78,7 +94,7 @@ export default function LoginPortal({ onLoginSuccess }) {
     password: ''
   });
 
-  // Estado formulario Solicitud de Registro con Ficha Personal Ampliada
+  // Estado formulario Solicitud de Registro (sin almacenar contraseñas en Firestore ni localStorage)
   const [formRegistro, setFormRegistro] = useState({
     nombre: '',
     cedula: '',
@@ -93,16 +109,16 @@ export default function LoginPortal({ onLoginSuccess }) {
   });
 
   // ============================================================================
-  // VALIDACIÓN DE INICIO DE SESIÓN CON VERIFICACIÓN REAL EN CLOUD FIRESTORE
+  // 1. AUTENTICACIÓN REAL CON FIREBASE AUTH (ZERO-TRUST)
   // ============================================================================
   const manejarLogin = async (e) => {
     e.preventDefault();
     setMensajeAlerta({ tipo: '', texto: '' });
 
-    const correoIngresado = credenciales.email.trim().toLowerCase();
-    const claveLimpia = credenciales.password.trim();
+    const correoLimpio = credenciales.email.trim().toLowerCase();
+    const claveLimpia = credenciales.password;
 
-    if (!correoIngresado || !claveLimpia) {
+    if (!correoLimpio || !claveLimpia) {
       setMensajeAlerta({
         tipo: 'error',
         texto: 'Por favor ingresa tu correo corporativo y contraseña.'
@@ -110,183 +126,52 @@ export default function LoginPortal({ onLoginSuccess }) {
       return;
     }
 
-    // Si alguien escribe el correo antiguo presidencia@, redirigirlo al único correo oficial del CEO
-    const correoLimpio =
-      correoIngresado === 'presidencia@igcintegra.com'
-        ? 'deivy.melendez@igcintegra.com'
-        : correoIngresado;
-
     setCargando(true);
 
     try {
-      // 1. Buscar al usuario en Cloud Firestore ('igc_usuarios') para validar su aprobación y clave vigente
-      let usuarioFirestore = null;
-      try {
-        const q = query(
-          collection(db, 'igc_usuarios'),
-          where('email', '==', correoLimpio)
-        );
-        const snap = await getDocs(q);
-        snap.forEach((docSnap) => {
-          const data = docSnap.data();
-          usuarioFirestore = { id: docSnap.id, ...data };
-        });
-      } catch (errFirestore) {
-        console.warn('Verificando respaldo local de usuarios:', errFirestore);
-      }
-
-      // 2. Buscar también en respaldo LocalStorage ('igc_usuarios_registrados')
-      const usuariosLocales = JSON.parse(
-        localStorage.getItem('igc_usuarios_registrados') || '[]'
+      const userCredential = await signInWithEmailAndPassword(
+        auth,
+        correoLimpio,
+        claveLimpia
       );
-      const usuarioLocal = usuariosLocales.find(
-        (u) => u.email && u.email.toLowerCase() === correoLimpio
-      );
+      const fbUser = userCredential.user;
+      const emailAuth = (fbUser.email || correoLimpio).toLowerCase();
+      const esCuentaCEO = CEO_MASTER_EMAILS.includes(emailAuth);
 
-      // 3. Validación de Cuenta Maestra del Presidente / CEO (deivy.melendez@igcintegra.com)
-      if (correoLimpio === INTERNAL_CEO_ACCOUNT.email.toLowerCase()) {
-        const clavePersonalizadaLocal = localStorage.getItem('igc_ceo_custom_password');
+      // Bootstrap automático si inicia sesión una cuenta CEO maestra y aún no existe su perfil en igc_usuarios/{uid}
+      const refPerfil = doc(db, 'igc_usuarios', fbUser.uid);
+      const snapPerfil = await getDoc(refPerfil);
 
-        const claveVigenteCEO =
-          (usuarioFirestore?.password && usuarioFirestore.password !== '2026'
-            ? String(usuarioFirestore.password).trim()
-            : null) ||
-          (clavePersonalizadaLocal && clavePersonalizadaLocal !== '2026'
-            ? String(clavePersonalizadaLocal).trim()
-            : null) ||
-          (usuarioLocal?.password
-            ? String(usuarioLocal.password).trim()
-            : null) ||
-          INTERNAL_CEO_ACCOUNT.passwordDefault;
-
-        if (claveLimpia !== claveVigenteCEO) {
-          setMensajeAlerta({
-            tipo: 'error',
-            texto:
-              'Contraseña incorrecta para la cuenta maestra del CEO (deivy.melendez@igcintegra.com).'
-          });
-          setCargando(false);
-          return;
-        }
-
-        const perfilCEOUltimo = {
-          ...INTERNAL_CEO_ACCOUNT,
-          ...(usuarioLocal || {}),
-          ...(usuarioFirestore || {}),
-          email: 'deivy.melendez@igcintegra.com',
-          emailCorporativo: 'deivy.melendez@igcintegra.com',
+      if (!snapPerfil.exists() && esCuentaCEO) {
+        const perfilCEOInicial = {
+          uid: fbUser.uid,
+          email: emailAuth,
+          emailCorporativo: emailAuth,
+          nombre:
+            emailAuth === 'admin@igcintegra.com'
+              ? 'Administrador Maestro IGC'
+              : 'Ing. Deivy Meléndez',
+          cargo: 'Presidente / CEO',
+          especialidad: 'Ingeniería Hospitalaria (NFPA 99)',
           rol: 'CEO',
+          aprobado: true,
           estado: 'ACTIVO',
           permisoFirma: true,
-          password: claveVigenteCEO,
-          firmaImagenBase64:
-            usuarioFirestore?.firmaImagenBase64 ||
-            usuarioLocal?.firmaImagenBase64 ||
-            localStorage.getItem('igc_firma_ceo_base64') ||
-            ''
+          sedeAsignada: 'TODAS',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
         };
-
-        localStorage.setItem('igc_ceo_custom_password', claveVigenteCEO);
-        localStorage.setItem('igc_session_user', JSON.stringify(perfilCEOUltimo));
-        onLoginSuccess(perfilCEOUltimo);
-        setCargando(false);
-        return;
+        await setDoc(refPerfil, perfilCEOInicial);
       }
 
-      // 4. Validación de Especialistas, Coordinadores y Directores Autorizados por el CEO
-      let usuarioEncontrado = null;
-
-      if (
-        usuarioFirestore &&
-        String(usuarioFirestore.password || '2026').trim() === claveLimpia
-      ) {
-        usuarioEncontrado = usuarioFirestore;
-      } else if (
-        usuarioLocal &&
-        String(usuarioLocal.password || '2026').trim() === claveLimpia
-      ) {
-        usuarioEncontrado = usuarioLocal;
+      if (typeof onLoginSuccess === 'function') {
+        onLoginSuccess();
       }
-
-      // Si no está en usuarios aprobados, verificar en Cloud Firestore si tiene Solicitud PENDIENTE o RECHAZADA
-      if (!usuarioEncontrado) {
-        let solicitudEncontrada = null;
-        try {
-          const qSol = query(
-            collection(db, 'igc_solicitudes_usuarios'),
-            where('email', '==', correoLimpio)
-          );
-          const snapSol = await getDocs(qSol);
-          snapSol.forEach((d) => {
-            solicitudEncontrada = { id: d.id, ...d.data() };
-          });
-        } catch {
-          // Respaldo local si no hay red
-        }
-
-        if (!solicitudEncontrada) {
-          const solicitudesLocales = JSON.parse(
-            localStorage.getItem('igc_solicitudes_acceso') || '[]'
-          );
-          solicitudEncontrada = solicitudesLocales.find(
-            (s) => s.email && s.email.toLowerCase() === correoLimpio
-          );
-        }
-
-        if (solicitudEncontrada && solicitudEncontrada.estado === 'PENDIENTE') {
-          setMensajeAlerta({
-            tipo: 'warning',
-            texto:
-              'Tu solicitud de registro fue recibida y está PENDIENTE DE APROBACIÓN por Presidencia (CEO - Ing. Deivy Meléndez).'
-          });
-        } else if (solicitudEncontrada && solicitudEncontrada.estado === 'RECHAZADO') {
-          setMensajeAlerta({
-            tipo: 'error',
-            texto: 'Tu solicitud de acceso fue denegada por Presidencia.'
-          });
-        } else {
-          setMensajeAlerta({
-            tipo: 'error',
-            texto:
-              'Credenciales incorrectas o usuario aún no autorizado por el CEO en IGC INTEGRA.'
-          });
-        }
-        setCargando(false);
-        return;
-      }
-
-      // Validar que la cuenta esté ACTIVA
-      if (usuarioEncontrado.estado === 'PENDIENTE') {
-        setMensajeAlerta({
-          tipo: 'warning',
-          texto:
-            'Tu cuenta aún aguarda autorización del CEO en el Centro de Control de Usuarios.'
-        });
-        setCargando(false);
-        return;
-      }
-
-      if (
-        usuarioEncontrado.estado === 'INACTIVO' ||
-        usuarioEncontrado.estado === 'SUSPENDIDO'
-      ) {
-        setMensajeAlerta({
-          tipo: 'error',
-          texto:
-            'Esta cuenta se encuentra suspendida. Contacta a Presidencia (CEO).'
-        });
-        setCargando(false);
-        return;
-      }
-
-      // Acceso concedido
-      localStorage.setItem('igc_session_user', JSON.stringify(usuarioEncontrado));
-      onLoginSuccess(usuarioEncontrado);
     } catch (error) {
-      console.error('Error en autenticación:', error);
+      console.error('Error en inicio de sesión Firebase Auth:', error);
       setMensajeAlerta({
         tipo: 'error',
-        texto: 'Error al verificar credenciales. Intenta nuevamente.'
+        texto: traducirErrorFirebaseAuth(error)
       });
     } finally {
       setCargando(false);
@@ -294,7 +179,38 @@ export default function LoginPortal({ onLoginSuccess }) {
   };
 
   // ============================================================================
-  // ENVÍO DE SOLICITUD DE REGISTRO AL CENTRO DE CONTROL DEL CEO EN FIREBASE
+  // 2. RECUPERACIÓN SEGURA DE CONTRASEÑA VÍA FIREBASE AUTH
+  // ============================================================================
+  const manejarRecuperacionClave = async () => {
+    setMensajeAlerta({ tipo: '', texto: '' });
+    const correoLimpio = credenciales.email.trim().toLowerCase();
+    if (!correoLimpio) {
+      setMensajeAlerta({
+        tipo: 'warning',
+        texto: 'Escribe primero tu correo corporativo arriba para enviarte el enlace oficial de recuperación.'
+      });
+      return;
+    }
+
+    setCargando(true);
+    try {
+      await sendPasswordResetEmail(auth, correoLimpio);
+      setMensajeAlerta({
+        tipo: 'success',
+        texto: `Enlace de restablecimiento enviado a ${correoLimpio}. Revisa tu bandeja de entrada.`
+      });
+    } catch (error) {
+      setMensajeAlerta({
+        tipo: 'error',
+        texto: traducirErrorFirebaseAuth(error)
+      });
+    } finally {
+      setCargando(false);
+    }
+  };
+
+  // ============================================================================
+  // 3. REGISTRO REAL EN FIREBASE AUTH + PERFIL EN igc_usuarios/{uid}
   // ============================================================================
   const manejarSolicitudRegistro = async (e) => {
     e.preventDefault();
@@ -308,85 +224,94 @@ export default function LoginPortal({ onLoginSuccess }) {
       !formRegistro.direccion.trim() ||
       !formRegistro.telefono.trim() ||
       !formRegistro.email.trim() ||
-      !formRegistro.password.trim() ||
+      !formRegistro.password ||
       !formRegistro.cargo.trim() ||
       !formRegistro.especialidad
     ) {
       setMensajeAlerta({
         tipo: 'error',
-        texto:
-          'Todos los campos personales y técnicos (incluyendo Fecha de Nacimiento, Sexo y Dirección) son obligatorios.'
+        texto: 'Todos los campos personales, técnicos y de acceso son obligatorios.'
+      });
+      return;
+    }
+
+    if (formRegistro.password.length < 6) {
+      setMensajeAlerta({
+        tipo: 'error',
+        texto: 'La contraseña debe tener un mínimo de 6 caracteres.'
       });
       return;
     }
 
     setCargando(true);
-
-    const nuevaSolicitud = {
-      nombre: formRegistro.nombre.trim(),
-      cedula: formRegistro.cedula.trim().toUpperCase(),
-      fechaNacimiento: formRegistro.fechaNacimiento,
-      sexo: formRegistro.sexo,
-      direccion: formRegistro.direccion.trim(),
-      telefono: formRegistro.telefono.trim(),
-      email: formRegistro.email.trim().toLowerCase(),
-      password: formRegistro.password.trim(),
-      cargo: formRegistro.cargo.trim(),
-      especialidad: formRegistro.especialidad,
-      rol: 'ESPECIALISTA',
-      estado: 'PENDIENTE',
-      sedeAsignada: 'TODAS',
-      origenSolicitud: esAccesoMovil ? 'App Móvil' : 'Portal Web',
-      fechaSolicitud: new Date().toISOString()
-    };
+    const emailLimpio = formRegistro.email.trim().toLowerCase();
+    const esCuentaCEO = CEO_MASTER_EMAILS.includes(emailLimpio);
 
     try {
-      let docId = 'req-' + Date.now();
-      try {
-        const docRef = await addDoc(
-          collection(db, 'igc_solicitudes_usuarios'),
-          nuevaSolicitud
-        );
-        docId = docRef.id;
-      } catch (errFs) {
-        console.warn('Guardando solicitud en almacenamiento local sincronizado:', errFs);
+      const userCredential = await createUserWithEmailAndPassword(
+        auth,
+        emailLimpio,
+        formRegistro.password
+      );
+      const fbUser = userCredential.user;
+      const ahoraISO = new Date().toISOString();
+
+      // Nunca se almacena la contraseña en Firestore ni en localStorage
+      const perfilFirestore = esCuentaCEO
+        ? {
+            uid: fbUser.uid,
+            nombre: formRegistro.nombre.trim(),
+            cedula: formRegistro.cedula.trim().toUpperCase(),
+            fechaNacimiento: formRegistro.fechaNacimiento,
+            sexo: formRegistro.sexo,
+            direccion: formRegistro.direccion.trim(),
+            telefono: formRegistro.telefono.trim(),
+            email: emailLimpio,
+            emailCorporativo: emailLimpio,
+            cargo: formRegistro.cargo.trim() || 'Presidente / CEO',
+            especialidad: formRegistro.especialidad,
+            rol: 'CEO',
+            aprobado: true,
+            estado: 'ACTIVO',
+            permisoFirma: true,
+            sedeAsignada: 'TODAS',
+            origenSolicitud: esAccesoMovil ? 'App Móvil' : 'Portal Web',
+            createdAt: ahoraISO,
+            updatedAt: ahoraISO
+          }
+        : {
+            uid: fbUser.uid,
+            nombre: formRegistro.nombre.trim(),
+            cedula: formRegistro.cedula.trim().toUpperCase(),
+            fechaNacimiento: formRegistro.fechaNacimiento,
+            sexo: formRegistro.sexo,
+            direccion: formRegistro.direccion.trim(),
+            telefono: formRegistro.telefono.trim(),
+            email: emailLimpio,
+            emailCorporativo: emailLimpio,
+            cargo: formRegistro.cargo.trim(),
+            especialidad: formRegistro.especialidad,
+            rol: 'TECNICO_CAMPO',
+            aprobado: false,
+            estado: 'PENDIENTE',
+            permisoFirma: false,
+            sedeAsignada: 'TODAS',
+            origenSolicitud: esAccesoMovil ? 'App Móvil' : 'Portal Web',
+            fechaSolicitud: ahoraISO,
+            createdAt: ahoraISO,
+            updatedAt: ahoraISO
+          };
+
+      await setDoc(doc(db, 'igc_usuarios', fbUser.uid), perfilFirestore);
+
+      if (typeof onLoginSuccess === 'function') {
+        onLoginSuccess();
       }
-
-      const solicitudesActuales = JSON.parse(
-        localStorage.getItem('igc_solicitudes_acceso') || '[]'
-      );
-      const filtradas = solicitudesActuales.filter(
-        (s) => s.email.toLowerCase() !== nuevaSolicitud.email
-      );
-      filtradas.unshift({ id: docId, ...nuevaSolicitud });
-      localStorage.setItem('igc_solicitudes_acceso', JSON.stringify(filtradas));
-
-      setMensajeAlerta({
-        tipo: 'success',
-        texto:
-          'Solicitud enviada con éxito a Presidencia. El CEO (Ing. Deivy Meléndez) revisará tu ficha para autorizar tu acceso.'
-      });
-
-      setFormRegistro({
-        nombre: '',
-        cedula: '',
-        fechaNacimiento: '',
-        sexo: 'Masculino',
-        direccion: '',
-        telefono: '',
-        email: '',
-        password: '',
-        cargo: '',
-        especialidad: ESPECIALIDADES_INICIALES[0]
-      });
-      setTimeout(() => {
-        setModoVista('LOGIN');
-      }, 2400);
     } catch (error) {
-      console.error('Error registrando solicitud:', error);
+      console.error('Error registrando cuenta en Firebase Auth:', error);
       setMensajeAlerta({
         tipo: 'error',
-        texto: 'No se pudo procesar la solicitud. Verifica tu conexión.'
+        texto: traducirErrorFirebaseAuth(error)
       });
     } finally {
       setCargando(false);
@@ -450,7 +375,10 @@ export default function LoginPortal({ onLoginSuccess }) {
               letterSpacing: '0.6px'
             }}
           >
-            RIF: J-507899632 • {esAccesoMovil ? 'TERMINAL MÓVIL DE CAMPO PWA' : 'SISTEMA CORPORATIVO CMMS-ERP v2.0'}
+            RIF: J-507899632 •{' '}
+            {esAccesoMovil
+              ? 'TERMINAL MÓVIL DE CAMPO PWA'
+              : 'SISTEMA CORPORATIVO CMMS-ERP v2.0'}
           </p>
           <span
             style={{
@@ -466,7 +394,7 @@ export default function LoginPortal({ onLoginSuccess }) {
             }}
           >
             {esAccesoMovil && <Smartphone size={12} />}
-            Acceso Protegido y Autorizado por Presidencia (CEO)
+            Autenticación Zero-Trust • Firebase Security
           </span>
         </div>
 
@@ -528,7 +456,7 @@ export default function LoginPortal({ onLoginSuccess }) {
             }}
           >
             <UserPlus size={15} />
-            Solicitar Registro de Especialista
+            Solicitar Registro
           </button>
         </div>
 
@@ -604,6 +532,7 @@ export default function LoginPortal({ onLoginSuccess }) {
                   <input
                     type="email"
                     required
+                    autoComplete="email"
                     placeholder="usuario@igcintegra.com"
                     value={credenciales.email}
                     onChange={(e) =>
@@ -622,7 +551,7 @@ export default function LoginPortal({ onLoginSuccess }) {
                 </div>
               </div>
 
-              <div style={{ marginBottom: '22px' }}>
+              <div style={{ marginBottom: '14px' }}>
                 <label
                   style={{
                     display: 'block',
@@ -649,6 +578,7 @@ export default function LoginPortal({ onLoginSuccess }) {
                   <input
                     type={mostrarPasswordLogin ? 'text' : 'password'}
                     required
+                    autoComplete="current-password"
                     placeholder="••••••••"
                     value={credenciales.password}
                     onChange={(e) =>
@@ -683,6 +613,35 @@ export default function LoginPortal({ onLoginSuccess }) {
                 </div>
               </div>
 
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'flex-end',
+                  marginBottom: '18px'
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={manejarRecuperacionClave}
+                  disabled={cargando}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: '#0284c7',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    padding: 0
+                  }}
+                >
+                  <KeyRound size={13} />
+                  ¿Olvidaste tu contraseña?
+                </button>
+              </div>
+
               <button
                 type="submit"
                 disabled={cargando}
@@ -705,7 +664,7 @@ export default function LoginPortal({ onLoginSuccess }) {
               >
                 <ShieldCheck size={18} />
                 {cargando
-                  ? 'Verificando Autorización...'
+                  ? 'Autenticando en Firebase...'
                   : esAccesoMovil
                   ? 'Ingresar a la App Móvil'
                   : 'Ingresar al Portal Corporativo'}
@@ -724,7 +683,7 @@ export default function LoginPortal({ onLoginSuccess }) {
                   color: '#475569'
                 }}
               >
-                <strong>Control de Seguridad IGC INTEGRA:</strong> Completa tus datos personales y técnicos. Tu solicitud será revisada por Presidencia (CEO) para habilitar tu acceso.
+                <strong>Control Zero-Trust IGC INTEGRA:</strong> Completa tu ficha corporativa. Tu cuenta quedará pendiente hasta ser aprobada por Presidencia (CEO).
               </div>
 
               <div
@@ -838,7 +797,7 @@ export default function LoginPortal({ onLoginSuccess }) {
                   <input
                     type="text"
                     required
-                    placeholder="Ej: Especialista Electromédico / Residente"
+                    placeholder="Ej: Técnico de Campo / Especialista"
                     value={formRegistro.cargo}
                     onChange={(e) =>
                       setFormRegistro({ ...formRegistro, cargo: e.target.value })
@@ -874,7 +833,8 @@ export default function LoginPortal({ onLoginSuccess }) {
                   <input
                     type="email"
                     required
-                    placeholder="especialista@igcintegra.com"
+                    autoComplete="email"
+                    placeholder="usuario@igcintegra.com"
                     value={formRegistro.email}
                     onChange={(e) =>
                       setFormRegistro({ ...formRegistro, email: e.target.value })
@@ -885,13 +845,15 @@ export default function LoginPortal({ onLoginSuccess }) {
 
                 <div>
                   <label style={labelStyle}>
-                    <Lock size={13} /> Contraseña Solicitada *
+                    <Lock size={13} /> Contraseña de Seguridad *
                   </label>
                   <div style={{ position: 'relative' }}>
                     <input
                       type={mostrarPasswordRegistro ? 'text' : 'password'}
                       required
-                      placeholder="Mínimo 4 caracteres"
+                      minLength={6}
+                      autoComplete="new-password"
+                      placeholder="Mínimo 6 caracteres"
                       value={formRegistro.password}
                       onChange={(e) =>
                         setFormRegistro({ ...formRegistro, password: e.target.value })
@@ -939,8 +901,8 @@ export default function LoginPortal({ onLoginSuccess }) {
               >
                 <UserPlus size={18} />
                 {cargando
-                  ? 'Enviando Ficha a Presidencia...'
-                  : 'Enviar Solicitud para Aprobación del CEO'}
+                  ? 'Registrando Solicitud Segura...'
+                  : 'Solicitar Acceso para Aprobación de Presidencia'}
               </button>
             </form>
           )}
@@ -961,7 +923,7 @@ export default function LoginPortal({ onLoginSuccess }) {
         >
           <span>© 2026 IGC INTEGRA, C.A. • Todos los derechos reservados</span>
           <span style={{ fontWeight: '700', color: '#0284c7' }}>
-            Cloud Firestore + PWA Ready
+            Firebase Auth Zero-Trust
           </span>
         </div>
       </div>

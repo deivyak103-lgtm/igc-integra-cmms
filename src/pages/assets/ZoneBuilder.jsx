@@ -1078,27 +1078,7 @@ export default function ZoneBuilder({
             <FileText size={16} color="#0f172a" /> PDF Ficha Técnica (1 Pág.)
           </button>
 
-          {esCEO && totalLocalizaciones > 0 && (
-            <button
-              onClick={vaciarTodasLasSedesACero}
-              style={{
-                padding: '10px 14px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-              title="Vaciar todas las sedes y áreas para iniciar el módulo desde 0"
-            >
-              <Trash2 size={15} /> Vaciar a 0
-            </button>
-          )}
+          
         </div>
       </div>
 

@@ -2,13 +2,14 @@ import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../config/firebase';
 import {
   collection,
-  addDoc,
   onSnapshot,
   query,
   orderBy,
   limit,
+  setDoc,
   deleteDoc,
-  doc
+  doc,
+  getDocs
 } from 'firebase/firestore';
 import {
   MessageSquare,
@@ -19,520 +20,604 @@ import {
   Wrench,
   ShieldCheck,
   Trash2,
-  Users
+  Users,
+  Lock
 } from 'lucide-react';
 
 const CANALES_CORPORATIVOS = [
-  { id: 'GENERAL', nombre: '🌐 General IGC', icono: Users },
-  { id: 'SEDE_ACTIVA', nombre: '🏥 Canal de Sede', icono: Building2 },
-  { id: 'OPERACIONES_OTS', nombre: '🛠️ Operaciones y OTs', icono: Wrench },
-  { id: 'DIRECTIVA', nombre: '💼 Presidencia & Socios', icono: ShieldCheck }
-];
-
-const SEMILLA_MENSAJES_CHAT = [
-  {
-    id: 'msg-seed-1',
-    canal: 'GENERAL',
-    autorNombre: 'Ing. Deivy Meléndez',
-    autorCargo: 'Presidente / CEO',
-    autorEmail: 'deivy.melendez@igcintegra.com',
-    texto:
-      'Bienvenidos al Chat Corporativo Interno de IGC INTEGRA, C.A. Utilicen este canal para reportar avances de OTs, requerimientos de repuestos y novedades en clínicas.',
-    prioridad: 'NORMAL',
-    sedeNombre: 'Todas las Sedes',
-    fechaHora: '08:30 AM',
-    createdAt: new Date(Date.now() - 3600000).toISOString()
-  },
-  {
-    id: 'msg-seed-2',
-    canal: 'OPERACIONES_OTS',
-    autorNombre: 'Ing. Jesús Díaz',
-    autorCargo: 'Director Ingeniería Mecánica',
-    autorEmail: 'jesus.diaz@igcintegra.com',
-    texto:
-      'Completada la inspección del Chiller Trane 120 TR en San Bernardino. Presiones de R-134a estabilizadas.',
-    prioridad: 'NORMAL',
-    sedeNombre: 'CENTRO MEDICO DE CARACAS',
-    fechaHora: '09:15 AM',
-    createdAt: new Date(Date.now() - 1800000).toISOString()
-  }
+  { id: 'CANAL_GENERAL', nombre: '🌐 General IGC', icono: Users },
+  { id: 'CANAL_OPERACIONES', nombre: '🛠️ Operaciones y OTs', icono: Wrench },
+  { id: 'CANAL_COMERCIAL', nombre: '💼 Comercial y Sedes', icono: Building2 },
+  { id: 'CANAL_DIRECTIVA', nombre: '🛡️ Presidencia', icono: ShieldCheck }
 ];
 
 export default function CorporateChat({
   usuarioActivo,
+  esCEO = false,
   sedeActivaId = 'TODAS',
   sedeActivaNombre = 'Todas las Sedes Consolidado',
-  abiertoExternamente = false,
-  onCerrarExterno
+  usuariosDirectorio = [],
+  modoEmbebido = false,
+  abierto = false,
+  onCerrar,
+  onMensajesChange
 }) {
-  const [abierto, setAbierto] = useState(false);
-  const [canalActivo, setCanalActivo] = useState('GENERAL');
+  const [modoChat, setModoChat] = useState('GRUPAL'); // 'GRUPAL' | 'PRIVADO_DM'
+  const [canalActivo, setCanalActivo] = useState('CANAL_GENERAL');
+  const [directorioInterno, setDirectorioInterno] = useState([]);
+  const [destinatarioDMEmail, setDestinatarioDMEmail] = useState('');
   const [mensajes, setMensajes] = useState([]);
   const [nuevoTexto, setNuevoTexto] = useState('');
   const [esUrgenteNFPA, setEsUrgenteNFPA] = useState(false);
-  const [noLeidos, setNoLeidos] = useState(0);
   const finalChatRef = useRef(null);
 
-  useEffect(() => {
-    if (abiertoExternamente) {
-      setAbierto(true);
-      setNoLeidos(0);
-    }
-  }, [abiertoExternamente]);
+  const miEmailActual = (
+    usuarioActivo?.emailCorporativo ||
+    usuarioActivo?.email ||
+    ''
+  ).toLowerCase();
+  const miNombreActual = usuarioActivo?.nombre || 'Usuario IGC';
+  const miCargoActual = usuarioActivo?.cargo || usuarioActivo?.rol || 'Personal IGC';
 
-  // Suscripción en tiempo real a Cloud Firestore + Respaldo LocalStorage
+  // Cargar directorio aprobado desde prop o desde Firestore igc_usuarios
   useEffect(() => {
-    const cacheLocal = JSON.parse(localStorage.getItem('igc_internal_chat_v1') || 'null');
-    if (Array.isArray(cacheLocal) && cacheLocal.length > 0) {
-      setMensajes(cacheLocal);
-    } else {
-      localStorage.setItem('igc_internal_chat_v1', JSON.stringify(SEMILLA_MENSAJES_CHAT));
-      setMensajes(SEMILLA_MENSAJES_CHAT);
-    }
-
-    let unsubscribe = null;
-    try {
-      const q = query(
-        collection(db, 'igc_chat_mensajes'),
-        orderBy('createdAt', 'asc'),
-        limit(120)
+    if (Array.isArray(usuariosDirectorio) && usuariosDirectorio.length > 0) {
+      const aprobados = usuariosDirectorio.filter(
+        (u) => u?.aprobado !== false && u?.estado !== 'SUSPENDIDO'
       );
-      unsubscribe = onSnapshot(
-        q,
-        (snapshot) => {
-          const remotos = [];
-          snapshot.forEach((d) => remotos.push({ id: d.id, ...d.data() }));
-          if (remotos.length > 0) {
-            setMensajes(remotos);
-            localStorage.setItem('igc_internal_chat_v1', JSON.stringify(remotos));
-            if (!abierto) {
-              setNoLeidos((prev) => prev + 1);
-            }
+      setDirectorioInterno(aprobados);
+      return;
+    }
+
+    if (!usuarioActivo?.aprobado) return;
+
+    let cancelado = false;
+    getDocs(collection(db, 'igc_usuarios'))
+      .then((snap) => {
+        if (cancelado) return;
+        const lista = [];
+        snap.forEach((d) => {
+          const data = d.data() || {};
+          if (data.aprobado === true && data.estado !== 'SUSPENDIDO') {
+            lista.push({ id: d.id, ...data });
           }
-        },
-        () => {
-          // Modo local silencioso si no hay red
-        }
-      );
-    } catch {
-      // Fallback local activo
-    }
+        });
+        setDirectorioInterno(lista);
+      })
+      .catch(() => {
+        // Silencioso si no hay red
+      });
 
     return () => {
-      if (unsubscribe) unsubscribe();
+      cancelado = true;
     };
-  }, []);
+  }, [usuariosDirectorio, usuarioActivo?.aprobado]);
+
+  const contactosDM = directorioInterno.filter(
+    (u) => (u.email || '').toLowerCase() && (u.email || '').toLowerCase() !== miEmailActual
+  );
 
   useEffect(() => {
-    if (abierto && finalChatRef.current) {
+    if (!destinatarioDMEmail && contactosDM.length > 0) {
+      setDestinatarioDMEmail((contactosDM[0].email || '').toLowerCase());
+    }
+  }, [contactosDM, destinatarioDMEmail]);
+
+  // Suscripción única en tiempo real a Firestore (igc_chat_messages)
+  useEffect(() => {
+    if (!usuarioActivo?.aprobado) return undefined;
+
+    const q = query(
+      collection(db, 'igc_chat_messages'),
+      orderBy('timestamp', 'asc'),
+      limit(150)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const remotos = [];
+        snapshot.forEach((d) => remotos.push({ id: d.id, ...d.data() }));
+        setMensajes(remotos);
+        if (typeof onMensajesChange === 'function') {
+          onMensajesChange(remotos.length);
+        }
+      },
+      (err) => {
+        console.warn('Listener de chat corporativo en espera:', err?.code || err);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [usuarioActivo?.aprobado]);
+
+  useEffect(() => {
+    if ((modoEmbebido || abierto) && finalChatRef.current) {
       finalChatRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [mensajes, abierto, canalActivo]);
+  }, [mensajes, abierto, modoEmbebido, modoChat, canalActivo, destinatarioDMEmail]);
+
+  const contactoSeleccionado =
+    contactosDM.find((u) => (u.email || '').toLowerCase() === destinatarioDMEmail) || null;
 
   const enviarMensajeChat = async (e) => {
     e.preventDefault();
-    if (!nuevoTexto.trim()) return;
+    if (!nuevoTexto.trim() || !usuarioActivo?.aprobado) return;
+    if (modoChat === 'PRIVADO_DM' && !contactoSeleccionado) return;
 
-    const hora = new Date().toLocaleTimeString('es-VE', {
-      hour: '2-digit',
-      minute: '2-digit'
-    });
+    const ahora = new Date();
+    const idMsg = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const destEmail = (contactoSeleccionado?.email || '').toLowerCase();
 
     const nuevoMsg = {
-      canal: canalActivo,
-      autorNombre: usuarioActivo?.nombre || 'Ing. Deivy Meléndez',
-      autorCargo: usuarioActivo?.cargo || 'Presidente / CEO',
-      autorEmail: usuarioActivo?.email || 'deivy.melendez@igcintegra.com',
+      id: idMsg,
+      tipoConversacion: modoChat === 'GRUPAL' ? 'CANAL_GRUPAL' : 'PRIVADO_1A1',
+      canalId:
+        modoChat === 'GRUPAL'
+          ? canalActivo
+          : [miEmailActual, destEmail].sort().join('__'),
+      canal: modoChat === 'GRUPAL' ? canalActivo : 'PRIVADO_1A1',
+      remitenteNombre: miNombreActual,
+      remitenteEmail: miEmailActual,
+      remitenteCargo: miCargoActual,
+      destinatarioEmail: modoChat === 'PRIVADO_DM' ? destEmail : 'TODOS',
+      destinatarioNombre:
+        modoChat === 'PRIVADO_DM'
+          ? contactoSeleccionado?.nombre || destEmail
+          : CANALES_CORPORATIVOS.find((c) => c.id === canalActivo)?.nombre || canalActivo,
       texto: nuevoTexto.trim(),
       prioridad: esUrgenteNFPA ? 'URGENTE_NFPA99' : 'NORMAL',
       sedeId: sedeActivaId,
       sedeNombre: sedeActivaNombre,
-      fechaHora: hora,
-      createdAt: new Date().toISOString()
+      fechaHora: ahora.toLocaleTimeString('es-VE', {
+        hour: '2-digit',
+        minute: '2-digit'
+      }),
+      createdAt: ahora.toISOString(),
+      timestamp: ahora.getTime()
     };
 
     setNuevoTexto('');
     setEsUrgenteNFPA(false);
 
-    // Guardar inmediatamente en estado y caché local
-    const idTemp = 'msg-' + Date.now();
-    const actualizados = [...mensajes, { id: idTemp, ...nuevoMsg }];
-    setMensajes(actualizados);
-    localStorage.setItem('igc_internal_chat_v1', JSON.stringify(actualizados));
-
-    // Sincronizar con Cloud Firestore para todos los teléfonos y PCs conectados
     try {
-      await addDoc(collection(db, 'igc_chat_mensajes'), nuevoMsg);
-    } catch {
-      // Guardado en local
+      await setDoc(doc(db, 'igc_chat_messages', idMsg), nuevoMsg);
+    } catch (err) {
+      console.error('Error enviando mensaje corporativo:', err);
     }
   };
 
   const eliminarMensaje = async (msg) => {
-    const filtrados = mensajes.filter((m) => m.id !== msg.id);
-    setMensajes(filtrados);
-    localStorage.setItem('igc_internal_chat_v1', JSON.stringify(filtrados));
+    if (!msg?.id) return;
+    const esAutor = (msg.remitenteEmail || msg.autorEmail || '').toLowerCase() === miEmailActual;
+    if (!esCEO && !esAutor) return;
 
     try {
-      if (msg.id && !String(msg.id).startsWith('msg-')) {
-        await deleteDoc(doc(db, 'igc_chat_mensajes', msg.id));
-      }
-    } catch {
-      // Eliminado local
+      await deleteDoc(doc(db, 'igc_chat_messages', msg.id));
+    } catch (err) {
+      console.error('Error eliminando mensaje de chat:', err);
     }
   };
 
-  const mensajesCanal = mensajes.filter((m) => m.canal === canalActivo);
+  const mensajesFiltrados = mensajes.filter((m) => {
+    if (modoChat === 'GRUPAL') {
+      const canalMsg = m.canalId || m.canal || 'CANAL_GENERAL';
+      const normalizado =
+        canalMsg === 'GENERAL'
+          ? 'CANAL_GENERAL'
+          : canalMsg === 'OPERACIONES_OTS'
+          ? 'CANAL_OPERACIONES'
+          : canalMsg === 'DIRECTIVA'
+          ? 'CANAL_DIRECTIVA'
+          : canalMsg;
+      return (m.tipoConversacion || 'CANAL_GRUPAL') === 'CANAL_GRUPAL' && normalizado === canalActivo;
+    }
 
-  const cerrarPanel = () => {
-    setAbierto(false);
-    if (onCerrarExterno) onCerrarExterno();
-  };
+    if (!destinatarioDMEmail) return false;
+    const rem = (m.remitenteEmail || m.autorEmail || '').toLowerCase();
+    const dest = (m.destinatarioEmail || '').toLowerCase();
+    return (
+      m.tipoConversacion === 'PRIVADO_1A1' &&
+      ((rem === miEmailActual && dest === destinatarioDMEmail) ||
+        (rem === destinatarioDMEmail && dest === miEmailActual))
+    );
+  });
+
+  if (!modoEmbebido && !abierto) {
+    return null;
+  }
+
+  const contenedorStyle = modoEmbebido
+    ? {
+        width: '100%',
+        minHeight: '520px',
+        maxHeight: '72vh',
+        backgroundColor: '#ffffff',
+        borderRadius: '16px',
+        border: '1.5px solid #cbd5e1',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        boxShadow: '0 6px 18px rgba(15, 23, 42, 0.08)'
+      }
+    : {
+        position: 'fixed',
+        bottom: '20px',
+        right: '20px',
+        width: '395px',
+        maxWidth: 'calc(100vw - 32px)',
+        height: '570px',
+        maxHeight: 'calc(100vh - 80px)',
+        backgroundColor: '#ffffff',
+        borderRadius: '18px',
+        boxShadow: '0 25px 50px -12px rgba(15, 23, 42, 0.55)',
+        border: '2px solid #0284c7',
+        zIndex: 9995,
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden'
+      };
 
   return (
-    <div className="no-print">
-      {/* BOTÓN FLOTANTE EN ESQUINA INFERIOR DERECHA */}
-      {!abierto && (
+    <div className="no-print" style={contenedorStyle}>
+      {/* CABECERA */}
+      <div
+        style={{
+          background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)',
+          color: '#ffffff',
+          padding: '13px 16px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center'
+        }}
+      >
+        <div>
+          <div
+            style={{
+              fontWeight: '900',
+              fontSize: '14px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px'
+            }}
+          >
+            <MessageSquare size={16} color="#38bdf8" />
+            Chat Corporativo IGC INTEGRA
+          </div>
+          <div style={{ fontSize: '10.5px', color: '#93c5fd', marginTop: '2px' }}>
+            Conectado en tiempo real • {miNombreActual}
+          </div>
+        </div>
+        {!modoEmbebido && typeof onCerrar === 'function' && (
+          <button
+            type="button"
+            onClick={onCerrar}
+            style={{
+              background: 'rgba(255,255,255,0.12)',
+              border: 'none',
+              color: '#ffffff',
+              borderRadius: '8px',
+              padding: '6px',
+              cursor: 'pointer'
+            }}
+          >
+            <X size={16} />
+          </button>
+        )}
+      </div>
+
+      {/* CONMUTADOR: CANALES GRUPALES vs MENSAJES PRIVADOS 1 A 1 */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: '1fr 1fr',
+          backgroundColor: '#f1f5f9',
+          padding: '6px',
+          gap: '6px',
+          borderBottom: '1px solid #e2e8f0'
+        }}
+      >
         <button
-          onClick={() => {
-            setAbierto(true);
-            setNoLeidos(0);
-          }}
+          type="button"
+          onClick={() => setModoChat('GRUPAL')}
           style={{
-            position: 'fixed',
-            bottom: '22px',
-            right: '24px',
-            zIndex: 9990,
-            padding: '13px 18px',
-            borderRadius: '999px',
-            background: 'linear-gradient(135deg, #0f172a 0%, #0284c7 100%)',
-            color: '#ffffff',
-            border: '2px solid #38bdf8',
-            boxShadow: '0 12px 25px rgba(2, 132, 199, 0.45)',
+            padding: '7px',
+            borderRadius: '8px',
+            border: 'none',
+            fontSize: '11.5px',
+            fontWeight: '800',
             cursor: 'pointer',
+            backgroundColor: modoChat === 'GRUPAL' ? '#0284c7' : 'transparent',
+            color: modoChat === 'GRUPAL' ? '#ffffff' : '#475569'
+          }}
+        >
+          🏢 Canales Grupales
+        </button>
+        <button
+          type="button"
+          onClick={() => setModoChat('PRIVADO_DM')}
+          style={{
+            padding: '7px',
+            borderRadius: '8px',
+            border: 'none',
+            fontSize: '11.5px',
+            fontWeight: '800',
+            cursor: 'pointer',
+            backgroundColor: modoChat === 'PRIVADO_DM' ? '#7c3aed' : 'transparent',
+            color: modoChat === 'PRIVADO_DM' ? '#ffffff' : '#475569',
             display: 'flex',
             alignItems: 'center',
-            gap: '8px',
-            fontWeight: '900',
-            fontSize: '13px'
+            justifyContent: 'center',
+            gap: '4px'
           }}
         >
-          <MessageSquare size={19} color="#38bdf8" />
-          <span>Chat Interno IGC</span>
-          {noLeidos > 0 && (
-            <span
-              style={{
-                backgroundColor: '#ef4444',
-                color: '#ffffff',
-                padding: '2px 7px',
-                borderRadius: '999px',
-                fontSize: '10.5px',
-                fontWeight: '900'
-              }}
-            >
-              {noLeidos}
-            </span>
-          )}
+          <Lock size={12} /> Privado 1 a 1
         </button>
-      )}
+      </div>
 
-      {/* VENTANA LATERAL DESLIZANTE DEL CHAT CORPORATIVO EN TIEMPO REAL */}
-      {abierto && (
-        <div
-          style={{
-            position: 'fixed',
-            bottom: '20px',
-            right: '20px',
-            width: '395px',
-            maxWidth: 'calc(100vw - 32px)',
-            height: '580px',
-            maxHeight: 'calc(100vh - 80px)',
-            backgroundColor: '#ffffff',
-            borderRadius: '18px',
-            border: '2px solid #0f172a',
-            boxShadow: '0 25px 50px -12px rgba(15, 23, 42, 0.55)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            zIndex: 9998,
-            fontFamily: 'system-ui, -apple-system, sans-serif'
-          }}
-        >
-          {/* Cabecera del Chat */}
-          <div
-            style={{
-              background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)',
-              color: '#ffffff',
-              padding: '14px 16px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <MessageSquare size={20} color="#38bdf8" />
-              <div>
-                <div style={{ fontSize: '14px', fontWeight: '900' }}>
-                  Chat Interno — IGC INTEGRA, C.A.
-                </div>
-                <div style={{ fontSize: '10.5px', color: '#93c5fd', fontWeight: '600' }}>
-                  ● Sincronizado en la Nube (PC y Teléfonos)
-                </div>
-              </div>
-            </div>
-
-            <button
-              onClick={cerrarPanel}
-              style={{
-                background: 'rgba(255,255,255,0.15)',
-                border: 'none',
-                color: '#ffffff',
-                padding: '6px',
-                borderRadius: '8px',
-                cursor: 'pointer'
-              }}
-            >
-              <X size={18} />
-            </button>
-          </div>
-
-          {/* Selector de los 4 Canales Corporativos */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(2, 1fr)',
-              gap: '4px',
-              padding: '8px',
-              backgroundColor: '#f1f5f9',
-              borderBottom: '1px solid #cbd5e1'
-            }}
-          >
+      {/* SELECTOR DE CANAL O DE USUARIO DESTINATARIO */}
+      <div
+        style={{
+          padding: '8px 10px',
+          backgroundColor: '#f8fafc',
+          borderBottom: '1px solid #e2e8f0'
+        }}
+      >
+        {modoChat === 'GRUPAL' ? (
+          <div style={{ display: 'flex', gap: '5px', overflowX: 'auto' }}>
             {CANALES_CORPORATIVOS.map((c) => {
+              const Icono = c.icono;
               const activo = canalActivo === c.id;
               return (
                 <button
                   key={c.id}
+                  type="button"
                   onClick={() => setCanalActivo(c.id)}
                   style={{
-                    padding: '6px 8px',
+                    padding: '6px 10px',
                     borderRadius: '8px',
-                    border: activo ? '1.5px solid #0284c7' : '1px solid transparent',
-                    backgroundColor: activo ? '#ffffff' : 'transparent',
-                    color: activo ? '#0369a1' : '#475569',
+                    border: activo ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
+                    backgroundColor: activo ? '#0284c7' : '#ffffff',
+                    color: activo ? '#ffffff' : '#334155',
                     fontSize: '11px',
                     fontWeight: '800',
                     cursor: 'pointer',
-                    textAlign: 'left'
+                    whiteSpace: 'nowrap',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px'
                   }}
                 >
+                  <Icono size={12} />
                   {c.nombre}
                 </button>
               );
             })}
           </div>
+        ) : contactosDM.length === 0 ? (
+          <div style={{ fontSize: '11.5px', color: '#64748b', fontWeight: '600', padding: '4px' }}>
+            No hay otros usuarios aprobados disponibles aún para chat privado.
+          </div>
+        ) : (
+          <select
+            value={destinatarioDMEmail}
+            onChange={(e) => setDestinatarioDMEmail(e.target.value)}
+            style={{
+              width: '100%',
+              padding: '7px 10px',
+              borderRadius: '8px',
+              border: '1px solid #c4b5fd',
+              fontSize: '12px',
+              fontWeight: '700',
+              backgroundColor: '#ffffff',
+              color: '#0f172a'
+            }}
+          >
+            {contactosDM.map((u) => (
+              <option key={u.id || u.email} value={(u.email || '').toLowerCase()}>
+                🔒 {u.nombre} ({u.cargo || u.rol})
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
 
-          {/* Área de Mensajes */}
+      {/* BANDEJA DE MENSAJES */}
+      <div
+        style={{
+          flex: 1,
+          padding: '12px',
+          overflowY: 'auto',
+          backgroundColor: '#f1f5f9',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px'
+        }}
+      >
+        {mensajesFiltrados.length === 0 ? (
           <div
             style={{
-              flex: 1,
-              padding: '12px',
-              overflowY: 'auto',
-              backgroundColor: '#f8fafc',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px'
+              textAlign: 'center',
+              color: '#64748b',
+              fontSize: '12px',
+              padding: '32px 12px',
+              fontWeight: '600'
             }}
           >
-            {mensajesCanal.length === 0 ? (
+            Sin mensajes en esta conversación. Escribe abajo para comunicarte en tiempo real.
+          </div>
+        ) : (
+          mensajesFiltrados.map((m) => {
+            const autorEmail = (m.remitenteEmail || m.autorEmail || '').toLowerCase();
+            const esMio = autorEmail === miEmailActual;
+            const urgente = m.prioridad === 'URGENTE_NFPA99';
+
+            return (
               <div
+                key={m.id}
                 style={{
-                  textAlign: 'center',
-                  padding: '30px 14px',
-                  color: '#64748b',
-                  fontSize: '12px'
+                  alignSelf: esMio ? 'flex-end' : 'flex-start',
+                  maxWidth: '86%',
+                  backgroundColor: urgente
+                    ? '#fef2f2'
+                    : esMio
+                    ? modoChat === 'PRIVADO_DM'
+                      ? '#6d28d9'
+                      : '#0284c7'
+                    : '#ffffff',
+                  color: urgente ? '#991b1b' : esMio ? '#ffffff' : '#0f172a',
+                  padding: '9px 12px',
+                  borderRadius: esMio ? '14px 14px 3px 14px' : '14px 14px 14px 3px',
+                  border: urgente
+                    ? '2px solid #dc2626'
+                    : esMio
+                    ? 'none'
+                    : '1px solid #cbd5e1',
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.06)'
                 }}
               >
-                No hay mensajes en este canal. Escribe el primero abajo.
-              </div>
-            ) : (
-              mensajesCanal.map((msg) => {
-                const esMio =
-                  msg.autorEmail?.toLowerCase() === usuarioActivo?.email?.toLowerCase() ||
-                  msg.autorNombre === usuarioActivo?.nombre;
-                const esUrgente = msg.prioridad === 'URGENTE_NFPA99';
-
-                return (
-                  <div
-                    key={msg.id}
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '8px',
+                    marginBottom: '4px'
+                  }}
+                >
+                  <span
                     style={{
-                      alignSelf: esMio ? 'flex-end' : 'flex-start',
-                      maxWidth: '86%',
-                      backgroundColor: esUrgente
-                        ? '#fef2f2'
-                        : esMio
-                        ? '#e0f2fe'
-                        : '#ffffff',
-                      border: esUrgente
-                        ? '1.5px solid #ef4444'
-                        : esMio
-                        ? '1px solid #7dd3fc'
-                        : '1px solid #cbd5e1',
-                      borderRadius: '12px',
-                      padding: '9px 12px',
-                      boxShadow: '0 2px 4px rgba(0,0,0,0.04)'
+                      fontSize: '10.5px',
+                      fontWeight: '900',
+                      color: urgente ? '#dc2626' : esMio ? '#e0f2fe' : '#0369a1'
                     }}
                   >
-                    <div
+                    {urgente && '🚨 URGENTE NFPA 99 • '}
+                    {m.remitenteNombre || m.autorNombre || 'Usuario'}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                    <span
                       style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '8px',
-                        marginBottom: '4px'
+                        fontSize: '9.5px',
+                        opacity: 0.85,
+                        fontWeight: '700'
                       }}
                     >
-                      <span style={{ fontSize: '11px', fontWeight: '900', color: '#0f172a' }}>
-                        {msg.autorNombre}{' '}
-                        <span style={{ fontSize: '9.5px', color: '#0284c7', fontWeight: '700' }}>
-                          ({msg.autorCargo})
-                        </span>
-                      </span>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                        <span style={{ fontSize: '9.5px', color: '#64748b' }}>
-                          {msg.fechaHora}
-                        </span>
-                        {(esMio || usuarioActivo?.rol === 'CEO') && (
-                          <button
-                            onClick={() => eliminarMensaje(msg)}
-                            style={{
-                              background: 'transparent',
-                              border: 'none',
-                              color: '#94a3b8',
-                              cursor: 'pointer',
-                              padding: 0
-                            }}
-                            title="Borrar mensaje"
-                          >
-                            <Trash2 size={11} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {esUrgente && (
-                      <div
+                      {m.fechaHora || ''}
+                    </span>
+                    {(esCEO || esMio) && (
+                      <button
+                        type="button"
+                        onClick={() => eliminarMensaje(m)}
+                        title="Eliminar mensaje"
                         style={{
-                          fontSize: '10px',
-                          fontWeight: '900',
-                          color: '#dc2626',
-                          marginBottom: '3px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '4px'
+                          background: 'transparent',
+                          border: 'none',
+                          padding: 0,
+                          cursor: 'pointer',
+                          color: urgente ? '#dc2626' : esMio ? '#bae6fd' : '#94a3b8'
                         }}
                       >
-                        <AlertTriangle size={12} /> ALERTA URGENTE EN CAMPO / NFPA 99
-                      </div>
-                    )}
-
-                    <div
-                      style={{
-                        fontSize: '12.5px',
-                        color: '#1e293b',
-                        lineHeight: '1.35',
-                        whiteSpace: 'pre-wrap'
-                      }}
-                    >
-                      {msg.texto}
-                    </div>
-
-                    {msg.sedeNombre && msg.sedeNombre !== 'Todas las Sedes Consolidado' && (
-                      <div
-                        style={{
-                          fontSize: '9.5px',
-                          color: '#64748b',
-                          marginTop: '4px',
-                          fontWeight: '700'
-                        }}
-                      >
-                        📍 {msg.sedeNombre}
-                      </div>
+                        <Trash2 size={11} />
+                      </button>
                     )}
                   </div>
-                );
-              })
-            )}
-            <div ref={finalChatRef} />
-          </div>
+                </div>
 
-          {/* Formulario de Envío de Mensaje */}
-          <form
-            onSubmit={enviarMensajeChat}
+                <div
+                  style={{
+                    fontSize: '12.5px',
+                    lineHeight: '1.4',
+                    fontWeight: urgente ? '800' : '500',
+                    wordBreak: 'break-word'
+                  }}
+                >
+                  {m.texto}
+                </div>
+              </div>
+            );
+          })
+        )}
+        <div ref={finalChatRef} />
+      </div>
+
+      {/* FORMULARIO DE ENVÍO */}
+      <form
+        onSubmit={enviarMensajeChat}
+        style={{
+          padding: '10px 12px',
+          backgroundColor: '#ffffff',
+          borderTop: '1px solid #cbd5e1',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px'
+        }}
+      >
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            fontSize: '11px',
+            fontWeight: '800',
+            color: esUrgenteNFPA ? '#dc2626' : '#64748b',
+            cursor: 'pointer'
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={esUrgenteNFPA}
+            onChange={(e) => setEsUrgenteNFPA(e.target.checked)}
+          />
+          <AlertTriangle size={13} color={esUrgenteNFPA ? '#dc2626' : '#64748b'} />
+          Marcar como Alerta Crítica NFPA 99 / Emergencia en Sede
+        </label>
+
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <input
+            type="text"
+            value={nuevoTexto}
+            onChange={(e) => setNuevoTexto(e.target.value)}
+            placeholder={
+              modoChat === 'PRIVADO_DM'
+                ? `Mensaje privado para ${contactoSeleccionado?.nombre || 'usuario'}...`
+                : 'Escribe reporte técnico o mensaje...'
+            }
             style={{
-              padding: '10px 12px',
-              backgroundColor: '#ffffff',
-              borderTop: '1px solid #cbd5e1',
+              flex: 1,
+              padding: '9px 12px',
+              borderRadius: '10px',
+              border: '1px solid #cbd5e1',
+              fontSize: '12.5px',
+              outline: 'none'
+            }}
+          />
+          <button
+            type="submit"
+            disabled={modoChat === 'PRIVADO_DM' && !contactoSeleccionado}
+            style={{
+              padding: '9px 14px',
+              backgroundColor: esUrgenteNFPA
+                ? '#dc2626'
+                : modoChat === 'PRIVADO_DM'
+                ? '#7c3aed'
+                : '#0284c7',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: '10px',
+              fontWeight: '900',
+              cursor: 'pointer',
               display: 'flex',
-              flexDirection: 'column',
-              gap: '6px'
+              alignItems: 'center',
+              gap: '5px'
             }}
           >
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                fontSize: '11px',
-                fontWeight: '800',
-                color: esUrgenteNFPA ? '#dc2626' : '#64748b',
-                cursor: 'pointer'
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={esUrgenteNFPA}
-                onChange={(e) => setEsUrgenteNFPA(e.target.checked)}
-              />
-              🚨 Marcar como Alerta Urgente de Ingeniería / Emergencia Clínica
-            </label>
-
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <input
-                type="text"
-                placeholder="Escribe un mensaje para el equipo IGC INTEGRA..."
-                value={nuevoTexto}
-                onChange={(e) => setNuevoTexto(e.target.value)}
-                style={{
-                  flex: 1,
-                  padding: '9px 12px',
-                  borderRadius: '10px',
-                  border: '1px solid #cbd5e1',
-                  fontSize: '12.5px',
-                  outline: 'none'
-                }}
-              />
-              <button
-                type="submit"
-                style={{
-                  padding: '9px 14px',
-                  backgroundColor: '#0284c7',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: '10px',
-                  fontWeight: '800',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                <Send size={16} />
-              </button>
-            </div>
-          </form>
+            <Send size={15} />
+          </button>
         </div>
-      )}
+      </form>
     </div>
   );
 }

@@ -233,6 +233,37 @@ export const INITIAL_SALES_CATALOG_SEED = [
   }
 ];
 
+const sanitizarProductoPublico = (p) => ({
+  id: p.id || String(p.codigo || '').replace(/[^a-zA-Z0-9_-]/g, '_'),
+  codigo: String(p.codigo || '').trim().toUpperCase(),
+  nombre: String(p.nombre || '').trim().toUpperCase(),
+  marcaModelo: String(p.marcaModelo || '').trim(),
+  categoria: String(p.categoria || 'General').trim(),
+  incluyeEspecificaciones: String(p.incluyeEspecificaciones || '').trim().toUpperCase(),
+  unidad: String(p.unidad || 'UND').trim().toUpperCase(),
+  garantia: String(p.garantia || '12 Meses').trim(),
+  tiempoEntrega: String(p.tiempoEntrega || 'Consultar').trim(),
+  stockDisponible: Number(p.stockDisponible) || 0,
+  precioVentaUSD: Number(p.precioVentaUSD) || 0,
+  fotoUrl: String(p.fotoUrl || '').trim(),
+  publicado: Number(p.precioVentaUSD) > 0,
+  updatedAt: p.updatedAt || new Date().toISOString()
+});
+
+const sincronizarProductoCatalogoPublico = async (prod) => {
+  try {
+    const idDoc = prod.id || String(prod.codigo || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!idDoc) return;
+    if (Number(prod.precioVentaUSD) > 0) {
+      await setDoc(doc(db, 'catalogo_publico', idDoc), sanitizarProductoPublico(prod), { merge: true });
+    } else {
+      await deleteDoc(doc(db, 'catalogo_publico', idDoc)).catch(() => {});
+    }
+  } catch {
+    // Silencioso si no hay red o permisos
+  }
+};
+
 export default function SalesCatalogPortal({
   sedeActivaId = 'TODAS',
   sedeActivaNombre = 'Todas las Sedes Consolidado',
@@ -415,6 +446,24 @@ export default function SalesCatalogPortal({
       }
 
       // 2. Cargar Catálogo de Equipos de Venta desde Firestore + LocalStorage
+      if (modoVistaPublicaInicial) {
+        const listaPublica = [];
+        try {
+          const snapPub = await getDocs(collection(db, 'catalogo_publico'));
+          snapPub.forEach((d) => {
+            const itemPub = { id: d.id, ...d.data() };
+            if (Number(itemPub.precioVentaUSD) > 0 && itemPub.publicado !== false) {
+              listaPublica.push(itemPub);
+            }
+          });
+        } catch {
+          // Sin conexion
+        }
+        setCatalogoProductos(listaPublica);
+        setCotizacionesEmitidas([]);
+        return;
+      }
+
       const listaProd = [];
       try {
         const snapP = await getDocs(collection(db, 'salesCatalog'));
@@ -439,17 +488,37 @@ export default function SalesCatalogPortal({
       if (listaProd.length === 0) {
         INITIAL_SALES_CATALOG_SEED.forEach((itemSemilla) => {
           const idDoc = itemSemilla.codigo.replace(/[^a-zA-Z0-9_-]/g, '_');
-          setDoc(doc(db, 'salesCatalog', idDoc), itemSemilla, { merge: true }).catch(
-            () => {}
-          );
+          setDoc(doc(db, 'salesCatalog', idDoc), itemSemilla, { merge: true }).catch(() => {});
+          sincronizarProductoCatalogoPublico({ ...itemSemilla, id: idDoc });
         });
+      } else {
+        try {
+          const snapCheckPub = await getDocs(collection(db, 'catalogo_publico'));
+          if (snapCheckPub.empty) {
+            baseCatalogo
+              .filter((p) => Number(p.precioVentaUSD) > 0)
+              .forEach((p) => sincronizarProductoCatalogoPublico(p));
+          }
+        } catch {
+          // Ignorar
+        }
       }
 
-      // 3. Cargar Historial de Cotizaciones y Pedidos Web
       const listaQuotes = [];
       try {
-        const snapQ = await getDocs(collection(db, 'salesQuotes'));
-        snapQ.forEach((d) => listaQuotes.push({ id: d.id, ...d.data() }));
+        const [snapQ, snapWeb] = await Promise.all([
+          getDocs(collection(db, 'salesQuotes')).catch(() => null),
+          getDocs(collection(db, 'solicitudes_catalogo_publico')).catch(() => null)
+        ]);
+        if (snapQ) snapQ.forEach((d) => listaQuotes.push({ id: d.id, ...d.data() }));
+        if (snapWeb) {
+          snapWeb.forEach((d) => {
+            const dataWeb = { id: d.id, origenWebPublica: true, ...d.data() };
+            if (!listaQuotes.some((x) => x.id === dataWeb.id || x.codigoOferta === dataWeb.codigoOferta)) {
+              listaQuotes.push(dataWeb);
+            }
+          });
+        }
       } catch {
         // Fallback local
       }
@@ -941,12 +1010,34 @@ export default function SalesCatalogPortal({
       createdAt: new Date().toISOString()
     };
 
-    const nuevaLista = [registroSolicitudWeb, ...cotizacionesEmitidas];
-    setCotizacionesEmitidas(nuevaLista);
-    localStorage.setItem(STORAGE_KEYS.SALES_QUOTES, JSON.stringify(nuevaLista));
+    const payloadSolicitudPublica = {
+      ...registroSolicitudWeb,
+      items: (registroSolicitudWeb.items || []).map((it) => ({
+        codigo: it.codigo || '',
+        nombre: it.nombre || '',
+        marcaModelo: it.marcaModelo || '',
+        unidad: it.unidad || 'UND',
+        cantidad: Number(it.cantidad) || 1,
+        precioUnitarioOfertaUSD: Number(it.precioUnitarioOfertaUSD) || 0
+      }))
+    };
+    delete payloadSolicitudPublica.gananciaNetaEstimadaUSD;
+    delete payloadSolicitudPublica.margenPorcentaje;
+    delete payloadSolicitudPublica.costoCompraUSD;
+    delete payloadSolicitudPublica.costoFleteUSD;
+    delete payloadSolicitudPublica.costoBaseUnitarioUSD;
+    delete payloadSolicitudPublica.margen;
+    delete payloadSolicitudPublica.utilidad;
+
+    if (!modoVistaPublicaInicial) {
+      const nuevaLista = [payloadSolicitudPublica, ...cotizacionesEmitidas];
+      setCotizacionesEmitidas(nuevaLista);
+      localStorage.setItem(STORAGE_KEYS.SALES_QUOTES, JSON.stringify(nuevaLista));
+    }
+
     setDoc(
-      doc(db, 'salesQuotes', registroSolicitudWeb.id),
-      registroSolicitudWeb,
+      doc(db, 'solicitudes_catalogo_publico', payloadSolicitudPublica.id),
+      payloadSolicitudPublica,
       { merge: true }
     ).catch(() => {});
 
@@ -1126,6 +1217,7 @@ export default function SalesCatalogPortal({
 
     try {
       await setDoc(doc(db, 'salesCatalog', idDocSeguro), payload, { merge: true });
+      await sincronizarProductoCatalogoPublico(payload);
     } catch {
       // Guardado local
     }
@@ -1234,6 +1326,7 @@ export default function SalesCatalogPortal({
 
         nuevosImportados.forEach((item) => {
           setDoc(doc(db, 'salesCatalog', item.id), item, { merge: true }).catch(() => {});
+          sincronizarProductoCatalogoPublico(item);
         });
 
         mostrarAlerta(
@@ -2631,6 +2724,7 @@ export default function SalesCatalogPortal({
                                       p.codigo.replace(/[^a-zA-Z0-9_-]/g, '_')
                                     )
                                   ).catch(() => {});
+                                  deleteDoc(doc(db, 'catalogo_publico', p.codigo.replace(/[^a-zA-Z0-9_-]/g, '_'))).catch(() => {});
                                 }
                               }}
                               style={btnActionSmall('#fee2e2', '#991b1b')}

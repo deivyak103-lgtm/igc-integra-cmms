@@ -1509,27 +1509,7 @@ export default function ResourcesPortal({
             <FileSpreadsheet size={15} /> Excel
           </button>
 
-          {esCEO && (
-            <button
-              onClick={vaciarPestanaActivaACero}
-              style={{
-                padding: '10px 12px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="Vaciar a 0 la pestaña actual"
-            >
-              <Trash2 size={14} /> Vaciar a 0
-            </button>
-          )}
+          
         </div>
       </div>
 

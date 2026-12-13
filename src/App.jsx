@@ -1,17 +1,28 @@
 import React, { useState, useEffect, useRef, Suspense } from 'react';
-import { db } from './config/firebase';
+import { initializeApp, getApps } from 'firebase/app';
+import {
+  getAuth,
+  onAuthStateChanged,
+  signOut,
+  sendPasswordResetEmail,
+  createUserWithEmailAndPassword
+} from 'firebase/auth';
+import { auth, db } from './config/firebase';
 import {
   collection,
   getDocs,
-  addDoc,
   updateDoc,
   deleteDoc,
   setDoc,
-  doc
+  doc,
+  getDoc,
+  onSnapshot,
+  deleteField
 } from 'firebase/firestore';
 
 import CorporateLogo from './components/CorporateLogo';
-import LoginPortal from './pages/auth/LoginPortal';
+import CorporateChat from './components/CorporateChat';
+import LoginPortal, { CEO_MASTER_EMAILS } from './pages/auth/LoginPortal';
 import ExecutiveDashboard from './pages/dashboard/ExecutiveDashboard';
 
 import {
@@ -29,7 +40,6 @@ import {
   ShoppingBag,
   Users,
   Download,
-  Upload,
   LogOut,
   CheckCircle2,
   XCircle,
@@ -38,18 +48,21 @@ import {
   ShieldCheck,
   AlertTriangle,
   MessageSquare,
-  Send,
   PenTool,
   Lock,
   Key,
   RefreshCw,
   FileText,
   Menu,
-  X
+  X,
+  Clock
 } from 'lucide-react';
 
+// Tiempo máximo de inactividad permitido: 30 minutos
+const INACTIVIDAD_LIMITE_MS = 30 * 60 * 1000;
+
 // ============================================================================
-// MOTOR GLOBAL DE AUDITORÍA DE BORRADOS (REGISTRA QUIÉN BORRÓ Y QUÉ BORRÓ)
+// MOTOR GLOBAL DE AUDITORÍA INMUTABLE (igc_audit_logs)
 // ============================================================================
 export const registrarAuditoriaBorrado = async ({
   modulo = 'General',
@@ -60,14 +73,11 @@ export const registrarAuditoriaBorrado = async ({
   usuario = null
 }) => {
   try {
-    let usrActivo = usuario;
-    if (!usrActivo) {
-      try {
-        usrActivo = JSON.parse(localStorage.getItem('igc_session_user') || 'null');
-      } catch {
-        usrActivo = null;
-      }
-    }
+    const usrActivo =
+      usuario ||
+      (typeof window !== 'undefined' ? window.__igcActiveUserProfile : null) ||
+      null;
+    const fbCurrent = auth.currentUser;
 
     const ahora = new Date();
     const nuevoLog = {
@@ -79,28 +89,26 @@ export const registrarAuditoriaBorrado = async ({
         minute: '2-digit',
         second: '2-digit'
       }),
-      usuarioNombre: usrActivo?.nombre || 'Usuario Activo',
-      usuarioEmail: usrActivo?.email || 'deivy.melendez@igcintegra.com',
-      usuarioRol: usrActivo?.rol || 'CEO',
-      modulo,
-      tipoRegistro,
-      codigo: String(codigo || 'S/C'),
-      nombre: String(nombre || 'Elemento eliminado'),
-      detalle: String(detalle || 'Eliminación ejecutada por el usuario')
+      usuarioUid: usrActivo?.uid || fbCurrent?.uid || 'uid-desconocido',
+      usuarioNombre:
+        usrActivo?.nombre || fbCurrent?.displayName || fbCurrent?.email || 'Usuario Autenticado',
+      usuarioEmail: (usrActivo?.email || fbCurrent?.email || 'sin-correo').toLowerCase(),
+      usuarioRol: usrActivo?.rol || 'OPERADOR',
+      modulo: String(modulo || 'General').slice(0, 140),
+      tipoRegistro: String(tipoRegistro || 'Registro').slice(0, 140),
+      codigo: String(codigo || 'S/C').slice(0, 100),
+      nombre: String(nombre || 'Elemento eliminado').slice(0, 200),
+      detalle: String(detalle || 'Eliminación ejecutada por el usuario').slice(0, 1000)
     };
-
-    const prevLocales = JSON.parse(localStorage.getItem('igc_audit_logs_v1') || '[]');
-    const actualizados = [nuevoLog, ...prevLocales].slice(0, 500);
-    localStorage.setItem('igc_audit_logs_v1', JSON.stringify(actualizados));
 
     try {
       await setDoc(doc(db, 'igc_audit_logs', nuevoLog.id), nuevoLog);
-    } catch {
-      // Respaldo garantizado en local
+    } catch (err) {
+      console.warn('No fue posible registrar auditoría en Firestore:', err?.code || err);
     }
 
     if (typeof window !== 'undefined' && typeof window.onAuditLogAddedIGC === 'function') {
-      window.onAuditLogAddedIGC(actualizados);
+      window.onAuditLogAddedIGC(nuevoLog);
     }
 
     return nuevoLog;
@@ -115,7 +123,7 @@ if (typeof window !== 'undefined') {
 }
 
 // ============================================================================
-// CARGA PEREZOSA (LAZY LOADING) DE LOS 12 MÓDULOS CORPORATIVOS
+// CARGA PEREZOSA (LAZY LOADING) DE LOS MÓDULOS CORPORATIVOS
 // ============================================================================
 const ZoneBuilder = React.lazy(() => import('./pages/assets/ZoneBuilder'));
 const EquipmentCatalog = React.lazy(() => import('./pages/assets/EquipmentCatalog'));
@@ -268,6 +276,8 @@ const ROLES_SISTEMA = [
   'AUDITOR_CLIENTE'
 ];
 
+const ROLES_FINANCIEROS = ['CEO', 'ADMINISTRACION_FINANZAS', 'CONTADORA_SENIAT'];
+
 const ESPECIALIDADES_TECNICAS = [
   'Ingeniería Hospitalaria (NFPA 99)',
   'Electromedicina y Equipos Biomédicos',
@@ -281,80 +291,10 @@ const ESPECIALIDADES_TECNICAS = [
   'Supervisión General de Operaciones'
 ];
 
-const CANALES_CHAT = [
-  {
-    id: 'CANAL_GENERAL',
-    nombre: '🏢 Canal General IGC INTEGRA'
-  },
-  {
-    id: 'CANAL_OPERACIONES',
-    nombre: '🛠️ Operaciones, OTs y Campo'
-  },
-  {
-    id: 'CANAL_COMERCIAL',
-    nombre: '💼 Presupuestos, Ventas y Administración'
-  }
-];
-
-const DIRECTORIO_BASE_DM = [
-  {
-    id: 'ceo-deivy-melendez-oficial',
-    nombre: 'Ing. Deivy Meléndez',
-    cedula: 'V-22603000',
-    fechaNacimiento: '1993-09-21',
-    sexo: 'Masculino',
-    direccion: 'Caracas, Distrito Capital',
-    telefono: '+58 412-0000000',
-    cargo: 'Presidente / CEO',
-    especialidad: 'Ingeniería Civil y Hospitalaria NFPA 99',
-    email: 'deivy.melendez@igcintegra.com',
-    rol: 'CEO'
-  },
-  {
-    id: 'dir-jesus-diaz',
-    nombre: 'Ing. Jesús Díaz',
-    cedula: 'V-19500200',
-    fechaNacimiento: '1991-05-14',
-    sexo: 'Masculino',
-    direccion: 'Caracas, Distrito Capital',
-    telefono: '+58 414-0000000',
-    cargo: 'Co-Fundador / Director Técnico',
-    especialidad: 'Sistemas HVAC, Chillers y Salas Limpias',
-    email: 'jesus.diaz@igcintegra.com',
-    rol: 'DIRECTOR_OPERACIONES'
-  },
-  {
-    id: 'coord-jesus-ramos',
-    nombre: 'Ing. Jesús Ramos',
-    cedula: 'V-20100300',
-    fechaNacimiento: '1992-08-10',
-    sexo: 'Masculino',
-    direccion: 'Caracas, Distrito Capital',
-    telefono: '+58 412-1112233',
-    cargo: 'Socio / Coordinador de Mantenimiento',
-    especialidad: 'Electromedicina y Gases Medicinales',
-    email: 'jesus.ramos@igcintegra.com',
-    rol: 'COORDINADOR_SEDE'
-  },
-  {
-    id: 'contadora-igc-oficial',
-    nombre: 'Lic. Contadora IGC Integra',
-    cedula: 'V-18000000',
-    fechaNacimiento: '1990-01-01',
-    sexo: 'Femenino',
-    direccion: 'Caracas, Distrito Capital',
-    telefono: '+58 412-2223344',
-    cargo: 'Contadora General y Auditora SENIAT',
-    especialidad: 'Contaduría Pública y Auditoría Fiscal',
-    email: 'contabilidad@igcintegra.com',
-    rol: 'ADMINISTRACION_FINANZAS'
-  }
-];
-
 export default function App() {
   // ============================================================================
   // DETECTOR ESTRICTO DE LOS 3 SUBDOMINIOS CORPORATIVOS:
-  // 1. catalogo.igcintegra.com -> Catálogo Público Directo
+  // 1. catalogo.igcintegra.com -> Catálogo Público Directo (solo catalogo_publico)
   // 2. appmovil.igcintegra.com -> App Móvil de Campo a Pantalla Completa
   // 3. app.igcintegra.com      -> Panel ERP de Escritorio Completo (Modo PC)
   // ============================================================================
@@ -388,41 +328,16 @@ export default function App() {
     }
   });
 
-  // 1. Estado de Sesión Activa
-  const [usuarioActivo, setUsuarioActivo] = useState(() => {
-    try {
-      const guardado = localStorage.getItem('igc_session_user');
-      return guardado ? JSON.parse(guardado) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const esRolContable =
-    usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS' ||
-    usuarioActivo?.rol === 'CONTADORA_SENIAT' ||
-    usuarioActivo?.email?.toLowerCase() === 'contabilidad@igcintegra.com';
+  // 1. Estado Real de Sesión Firebase Auth + Perfil Zero-Trust en igc_usuarios/{uid}
+  const [cargandoSesionAuth, setCargandoSesionAuth] = useState(true);
+  const [usuarioActivo, setUsuarioActivo] = useState(null);
+  const [avisoCierreInactividad, setAvisoCierreInactividad] = useState('');
 
   // 2. Navegación de los 12 Módulos Corporativos
-  const [moduloActivo, setModuloActivo] = useState(() => {
-    try {
-      const guardado = JSON.parse(localStorage.getItem('igc_session_user') || 'null');
-      if (
-        guardado?.rol === 'ADMINISTRACION_FINANZAS' ||
-        guardado?.rol === 'CONTADORA_SENIAT' ||
-        guardado?.email?.toLowerCase() === 'contabilidad@igcintegra.com'
-      ) {
-        return 'MOD_7_SENIAT';
-      }
-    } catch {
-      // Ignorar
-    }
-    return 'MOD_1_BI';
-  });
-
+  const [moduloActivo, setModuloActivo] = useState('MOD_4_OTS');
   const [menuLateralAbierto, setMenuLateralAbierto] = useState(true);
 
-  // 3. Selector Global de Sede Activa (SIN RECARGA FORZOSA DE SEDES ZOMBIE)
+  // 3. Selector Global de Sede Activa
   const [sedesDisponibles, setSedesDisponibles] = useState([]);
   const [sedeActivaId, setSedeActivaId] = useState(() => {
     return localStorage.getItem('igc_sede_activa_id') || 'TODAS';
@@ -433,20 +348,21 @@ export default function App() {
   const [tabUsuarios, setTabUsuarios] = useState('DIRECTORIO');
   const [usuariosRegistrados, setUsuariosRegistrados] = useState([]);
   const [solicitudesPendientes, setSolicitudesPendientes] = useState([]);
+  const [rolesSeleccionadosAprobacion, setRolesSeleccionadosAprobacion] = useState({});
   const [bitacoraBorrados, setBitacoraBorrados] = useState([]);
   const [notificacionGlobal, setNotificacionGlobal] = useState('');
+  const [creandoUsuarioDirecto, setCreandoUsuarioDirecto] = useState(false);
 
-  // Modal de Cambio de Contraseña
-  const [modalClaveUsuario, setModalClaveUsuario] = useState({
+  // Modal para editar ficha corporativa / enviar enlace de restablecimiento de clave
+  const [modalFichaUsuario, setModalFichaUsuario] = useState({
     abierto: false,
     usuario: null,
-    nuevaPassword: '',
-    confirmarPassword: '',
     nuevoTelefono: '',
-    nuevaCedula: ''
+    nuevaCedula: '',
+    nuevoCargo: ''
   });
 
-  // Formulario Completo de 12 Campos para Crear Usuario Directamente desde Presidencia (CEO)
+  // Formulario de Creación Directa desde Presidencia (usa instancia secundaria Firebase Auth, sin guardar password en Firestore)
   const [nuevoUsuarioCEO, setNuevoUsuarioCEO] = useState({
     nombre: '',
     cedula: '',
@@ -455,60 +371,367 @@ export default function App() {
     direccion: '',
     telefono: '',
     email: '',
-    password: '',
+    passwordTemporal: '',
     cargo: '',
     especialidad: ESPECIALIDADES_TECNICAS[0],
-    rol: 'ESPECIALISTA',
+    rol: 'TECNICO_CAMPO',
     sedeAsignada: 'TODAS',
     permisoFirma: false
   });
 
-  // 5. Chat Interno Corporativo en Tiempo Real
+  // 5. Chat Interno Corporativo Unificado (<CorporateChat />)
   const [chatAbierto, setChatAbierto] = useState(false);
-  const [modoChatPC, setModoChatPC] = useState('GRUPAL');
-  const [canalChatActivo, setCanalChatActivo] = useState('CANAL_GENERAL');
-  const [destinatarioDM, setDestinatarioDM] = useState(DIRECTORIO_BASE_DM[1]);
-  const [mensajesChat, setMensajesChat] = useState([]);
-  const [textoMensajeChat, setTextoMensajeChat] = useState('');
-  const chatScrollPCRef = useRef(null);
+  const [conteoMensajesChat, setConteoMensajesChat] = useState(0);
+
+  const ultimaActividadMsRef = useRef(Date.now());
+
+  // Purga inicial de almacenamiento legacy inseguro en localStorage
+  useEffect(() => {
+    try {
+      localStorage.removeItem('igc_session_user');
+      localStorage.removeItem('igc_usuarios_registrados');
+      localStorage.removeItem('igc_solicitudes_acceso');
+      localStorage.removeItem('igc_ceo_custom_password');
+    } catch {
+      // Ignorar
+    }
+  }, []);
+
+  // ============================================================================
+  // ESCUCHADOR OFICIAL FIREBASE AUTH + VERIFICACIÓN ZERO-TRUST igc_usuarios/{uid}
+  // ============================================================================
+  useEffect(() => {
+    let unsubPerfil = null;
+    let fallbackTimer = null;
+
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+      if (unsubPerfil) {
+        unsubPerfil();
+        unsubPerfil = null;
+      }
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+
+      if (!fbUser) {
+        setUsuarioActivo(null);
+        if (typeof window !== 'undefined') {
+          window.__igcActiveUserProfile = null;
+        }
+        setCargandoSesionAuth(false);
+        return;
+      }
+
+      const emailAuth = (fbUser.email || '').trim().toLowerCase();
+      const esCorreoCEO = CEO_MASTER_EMAILS.includes(emailAuth);
+      const refPerfil = doc(db, 'igc_usuarios', fbUser.uid);
+
+      unsubPerfil = onSnapshot(
+        refPerfil,
+        async (docSnap) => {
+          if (!docSnap.exists()) {
+            if (esCorreoCEO) {
+              const perfilCEO = {
+                uid: fbUser.uid,
+                email: emailAuth,
+                emailCorporativo: emailAuth,
+                nombre:
+                  emailAuth === 'admin@igcintegra.com'
+                    ? 'Administrador Maestro IGC'
+                    : 'Ing. Deivy Meléndez',
+                cargo: 'Presidente / CEO',
+                especialidad: 'Ingeniería Hospitalaria (NFPA 99)',
+                rol: 'CEO',
+                aprobado: true,
+                estado: 'ACTIVO',
+                permisoFirma: true,
+                sedeAsignada: 'TODAS',
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              };
+              try {
+                await setDoc(refPerfil, perfilCEO);
+              } catch (err) {
+                console.error('Error creando perfil inicial CEO:', err);
+              }
+              const sesionCEO = { id: fbUser.uid, ...perfilCEO };
+              setUsuarioActivo(sesionCEO);
+              if (typeof window !== 'undefined') window.__igcActiveUserProfile = sesionCEO;
+              setModuloActivo('MOD_1_BI');
+              setCargandoSesionAuth(false);
+              return;
+            }
+
+            // Usuario no CEO cuyo documento puede estar escribiéndose en registro o fue creado por consola
+            const perfilPendienteMem = {
+              id: fbUser.uid,
+              uid: fbUser.uid,
+              email: emailAuth,
+              emailCorporativo: emailAuth,
+              nombre: fbUser.displayName || emailAuth.split('@')[0] || 'Solicitante',
+              cargo: 'Técnico de Campo',
+              rol: 'TECNICO_CAMPO',
+              aprobado: false,
+              estado: 'PENDIENTE',
+              permisoFirma: false
+            };
+            setUsuarioActivo(perfilPendienteMem);
+            if (typeof window !== 'undefined') window.__igcActiveUserProfile = perfilPendienteMem;
+            setCargandoSesionAuth(false);
+
+            if (!fallbackTimer) {
+              fallbackTimer = setTimeout(async () => {
+                try {
+                  const verificacion = await getDoc(refPerfil);
+                  if (!verificacion.exists() && auth.currentUser?.uid === fbUser.uid) {
+                    const ahora = new Date().toISOString();
+                    await setDoc(refPerfil, {
+                      uid: fbUser.uid,
+                      email: emailAuth,
+                      emailCorporativo: emailAuth,
+                      nombre: fbUser.displayName || emailAuth.split('@')[0] || 'Solicitante',
+                      cargo: 'Técnico de Campo',
+                      especialidad: 'Ingeniería Hospitalaria (NFPA 99)',
+                      rol: 'TECNICO_CAMPO',
+                      aprobado: false,
+                      estado: 'PENDIENTE',
+                      permisoFirma: false,
+                      sedeAsignada: 'TODAS',
+                      fechaSolicitud: ahora,
+                      createdAt: ahora,
+                      updatedAt: ahora
+                    });
+                  }
+                } catch (err) {
+                  console.warn('Verificación diferida de perfil:', err?.code || err);
+                }
+              }, 1600);
+            }
+            return;
+          }
+
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+
+          const rawData = docSnap.data() || {};
+          const { password: _legacyPassword, ...datosLimpios } = rawData;
+
+          // Si el documento antiguo tenía un campo password heredado y el usuario es CEO, limpiarlo
+          if ('password' in rawData && esCorreoCEO) {
+            updateDoc(refPerfil, { password: deleteField() }).catch(() => {});
+          }
+
+          // Salvaguarda de arranque CEO
+          if (
+            esCorreoCEO &&
+            (datosLimpios.aprobado !== true ||
+              datosLimpios.rol !== 'CEO' ||
+              datosLimpios.estado !== 'ACTIVO')
+          ) {
+            setDoc(
+              refPerfil,
+              {
+                rol: 'CEO',
+                aprobado: true,
+                estado: 'ACTIVO',
+                permisoFirma: true,
+                updatedAt: new Date().toISOString()
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+
+          const rolEfectivo = esCorreoCEO ? 'CEO' : datosLimpios.rol || 'TECNICO_CAMPO';
+          const aprobadoEfectivo = esCorreoCEO
+            ? true
+            : datosLimpios.aprobado === true && datosLimpios.estado !== 'SUSPENDIDO';
+
+          const perfilConsolidado = {
+            ...datosLimpios,
+            id: docSnap.id,
+            uid: fbUser.uid,
+            email: emailAuth,
+            emailCorporativo: emailAuth,
+            rol: rolEfectivo,
+            aprobado: aprobadoEfectivo,
+            estado: esCorreoCEO ? 'ACTIVO' : datosLimpios.estado || 'PENDIENTE',
+            permisoFirma: esCorreoCEO ? true : Boolean(datosLimpios.permisoFirma)
+          };
+
+          setUsuarioActivo((prev) => {
+            const recienAutenticado = !prev || prev.uid !== perfilConsolidado.uid || !prev.aprobado;
+            if (recienAutenticado && aprobadoEfectivo) {
+              if (rolEfectivo === 'CONTADORA_SENIAT' || rolEfectivo === 'ADMINISTRACION_FINANZAS') {
+                setModuloActivo('MOD_7_SENIAT');
+              } else if (rolEfectivo === 'CEO') {
+                setModuloActivo('MOD_1_BI');
+              } else {
+                setModuloActivo('MOD_4_OTS');
+              }
+            }
+            return perfilConsolidado;
+          });
+
+          if (typeof window !== 'undefined') {
+            window.__igcActiveUserProfile = perfilConsolidado;
+          }
+          setCargandoSesionAuth(false);
+        },
+        (errorSnap) => {
+          console.error('Error leyendo perfil Zero-Trust:', errorSnap);
+          if (esCorreoCEO) {
+            const perfilEmergenciaCEO = {
+              id: fbUser.uid,
+              uid: fbUser.uid,
+              email: emailAuth,
+              emailCorporativo: emailAuth,
+              nombre:
+                emailAuth === 'admin@igcintegra.com'
+                  ? 'Administrador Maestro IGC'
+                  : 'Ing. Deivy Meléndez',
+              cargo: 'Presidente / CEO',
+              rol: 'CEO',
+              aprobado: true,
+              estado: 'ACTIVO',
+              permisoFirma: true
+            };
+            setUsuarioActivo(perfilEmergenciaCEO);
+          } else {
+            setUsuarioActivo({
+              id: fbUser.uid,
+              uid: fbUser.uid,
+              email: emailAuth,
+              nombre: fbUser.displayName || emailAuth,
+              rol: 'TECNICO_CAMPO',
+              aprobado: false,
+              estado: 'PENDIENTE'
+            });
+          }
+          setCargandoSesionAuth(false);
+        }
+      );
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubPerfil) unsubPerfil();
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+    };
+  }, []);
+
+  // ============================================================================
+  // CIERRE AUTOMÁTICO DE SESIÓN POR INACTIVIDAD TRAS 30 MINUTOS
+  // ============================================================================
+  useEffect(() => {
+    if (!usuarioActivo) return undefined;
+
+    ultimaActividadMsRef.current = Date.now();
+    let timerId = null;
+
+    const ejecutarCierrePorInactividad = async () => {
+      try {
+        await signOut(auth);
+      } catch (err) {
+        console.error('Error cerrando sesión por inactividad:', err);
+      }
+      setUsuarioActivo(null);
+      setModalUsuariosAbierto(false);
+      setChatAbierto(false);
+      setAvisoCierreInactividad(
+        'Por seguridad corporativa Zero-Trust, tu sesión se cerró automáticamente tras 30 minutos de inactividad.'
+      );
+    };
+
+    const reiniciarTemporizador = () => {
+      ultimaActividadMsRef.current = Date.now();
+      if (timerId) clearTimeout(timerId);
+      timerId = setTimeout(ejecutarCierrePorInactividad, INACTIVIDAD_LIMITE_MS);
+    };
+
+    const verificarAlVolverAPestana = () => {
+      if (document.visibilityState === 'visible') {
+        if (Date.now() - ultimaActividadMsRef.current >= INACTIVIDAD_LIMITE_MS) {
+          ejecutarCierrePorInactividad();
+        } else {
+          reiniciarTemporizador();
+        }
+      }
+    };
+
+    const eventosActividad = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click'
+    ];
+
+    eventosActividad.forEach((ev) =>
+      window.addEventListener(ev, reiniciarTemporizador, { passive: true })
+    );
+    document.addEventListener('visibilitychange', verificarAlVolverAPestana);
+    reiniciarTemporizador();
+
+    return () => {
+      if (timerId) clearTimeout(timerId);
+      eventosActividad.forEach((ev) =>
+        window.removeEventListener(ev, reiniciarTemporizador)
+      );
+      document.removeEventListener('visibilitychange', verificarAlVolverAPestana);
+    };
+  }, [usuarioActivo?.uid]);
 
   const miEmailActual = (
     usuarioActivo?.emailCorporativo ||
     usuarioActivo?.email ||
-    'deivy.melendez@igcintegra.com'
+    ''
   ).toLowerCase();
 
-  const miNombreActual = usuarioActivo?.nombre || 'Ing. Deivy Meléndez';
+  // Permisos RBAC derivados estrictamente del perfil aprobado
+  const usuarioEstaAprobado =
+    Boolean(usuarioActivo) &&
+    usuarioActivo.aprobado === true &&
+    usuarioActivo.estado !== 'SUSPENDIDO';
 
-  // Verificación Estricta de Cuenta Maestra del CEO (Ing. Deivy Meléndez)
   const esCEO =
-    usuarioActivo?.rol === 'CEO' &&
-    (miEmailActual === 'deivy.melendez@igcintegra.com' ||
-      miEmailActual === 'presidencia@igcintegra.com');
+    usuarioEstaAprobado &&
+    (usuarioActivo?.rol === 'CEO' || CEO_MASTER_EMAILS.includes(miEmailActual));
+
+  const esRolFinanciero =
+    usuarioEstaAprobado &&
+    (esCEO || ROLES_FINANCIEROS.includes(usuarioActivo?.rol));
+
+  const esRolContable =
+    usuarioEstaAprobado &&
+    (usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS' ||
+      usuarioActivo?.rol === 'CONTADORA_SENIAT');
 
   useEffect(() => {
-    window.onAuditLogAddedIGC = (listaActualizada) => {
-      setBitacoraBorrados(Array.isArray(listaActualizada) ? listaActualizada : []);
+    window.onAuditLogAddedIGC = (nuevoLog) => {
+      if (!nuevoLog) return;
+      setBitacoraBorrados((prev) =>
+        Array.isArray(nuevoLog) ? nuevoLog : [nuevoLog, ...prev]
+      );
     };
     return () => {
       window.onAuditLogAddedIGC = null;
     };
   }, []);
 
+  // IMPORTANTE ZERO-TRUST: Ninguna lectura a colecciones de Firestore si aprobado !== true
   useEffect(() => {
-    if (usuarioActivo) {
-      cargarSedesGlobales();
-      cargarUsuariosYSolicitudes();
-      cargarMensajesChat();
+    if (!usuarioEstaAprobado) return;
+
+    cargarSedesGlobales();
+    cargarUsuariosYSolicitudes();
+    if (esCEO) {
       cargarBitacoraAuditoria();
     }
-  }, [usuarioActivo, moduloActivo]);
-
-  useEffect(() => {
-    if (chatScrollPCRef.current) {
-      chatScrollPCRef.current.scrollTop = chatScrollPCRef.current.scrollHeight;
-    }
-  }, [mensajesChat, chatAbierto, modoChatPC, canalChatActivo, destinatarioDM]);
+  }, [usuarioEstaAprobado, usuarioActivo?.uid, moduloActivo, esCEO]);
 
   const mostrarMensaje = (texto) => {
     setNotificacionGlobal(texto);
@@ -516,39 +739,26 @@ export default function App() {
   };
 
   // ============================================================================
-  // CARGA DE BITÁCORA DE AUDITORÍA DE BORRADOS (QUIÉN BORRÓ QUÉ Y CUÁNDO)
+  // CARGA DE BITÁCORA INMUTABLE DE AUDITORÍA (SOLO CEO)
   // ============================================================================
   const cargarBitacoraAuditoria = async () => {
+    if (!esCEO) return;
     try {
       const logs = [];
-      try {
-        const snapLogs = await getDocs(collection(db, 'igc_audit_logs'));
-        snapLogs.forEach((d) => logs.push({ id: d.id, ...d.data() }));
-      } catch {
-        // Fallback local
-      }
-
-      const locales = JSON.parse(localStorage.getItem('igc_audit_logs_v1') || '[]');
-      if (Array.isArray(locales)) {
-        locales.forEach((loc) => {
-          if (!logs.some((x) => x.id === loc.id)) {
-            logs.push(loc);
-          }
-        });
-      }
-
+      const snapLogs = await getDocs(collection(db, 'igc_audit_logs'));
+      snapLogs.forEach((d) => logs.push({ id: d.id, ...d.data() }));
       logs.sort((a, b) => String(b.fechaISO || '').localeCompare(String(a.fechaISO || '')));
       setBitacoraBorrados(logs);
-      localStorage.setItem('igc_audit_logs_v1', JSON.stringify(logs));
     } catch (error) {
       console.error('Error cargando bitácora de auditoría:', error);
     }
   };
 
   // ============================================================================
-  // CARGA DE SEDES RAÍZ DESDE FIRESTORE + LOCALSTORAGE (RESPETANDO LISTA NEGRA)
+  // CARGA DE SEDES RAÍZ DESDE FIRESTORE (SOLO USUARIOS APROBADOS)
   // ============================================================================
   const cargarSedesGlobales = async () => {
+    if (!usuarioEstaAprobado) return;
     try {
       let idsEliminados = new Set();
       try {
@@ -595,7 +805,6 @@ export default function App() {
       const lista = Array.from(mapaSedes.values());
       setSedesDisponibles(lista);
 
-      // Si la sede activa ya fue eliminada, regresar automáticamente a TODAS
       if (sedeActivaId !== 'TODAS' && !lista.some((s) => s.id === sedeActivaId)) {
         setSedeActivaId('TODAS');
         localStorage.setItem('igc_sede_activa_id', 'TODAS');
@@ -607,245 +816,181 @@ export default function App() {
   };
 
   // ============================================================================
-  // GESTIÓN DE USUARIOS Y SOLICITUDES (APROBACIÓN EXCLUSIVA DEL CEO)
+  // GESTIÓN DE USUARIOS Y SOLICITUDES EN FIRESTORE (SIN LOCALSTORAGE NI CLAVES)
   // ============================================================================
   const cargarUsuariosYSolicitudes = async () => {
+    if (!usuarioEstaAprobado) return;
     try {
-      const listaCruda = [];
-      try {
-        const snapU = await getDocs(collection(db, 'igc_usuarios'));
-        snapU.forEach((d) => {
-          const data = d.data();
-          if (data.email?.toLowerCase() === 'presidencia@igcintegra.com') {
-            deleteDoc(doc(db, 'igc_usuarios', d.id)).catch(() => {});
-          } else {
-            listaCruda.push({ id: d.id, ...data });
-          }
-        });
-      } catch (err) {
-        console.warn('Leyendo usuarios de almacenamiento local:', err);
-      }
+      const aprobados = [];
+      const pendientes = [];
 
-      const localesU = JSON.parse(localStorage.getItem('igc_usuarios_registrados') || '[]');
-      if (Array.isArray(localesU)) {
-        localesU.forEach((uLocal) => {
-          if (uLocal.email?.toLowerCase() === 'presidencia@igcintegra.com') {
-            return;
-          }
-          listaCruda.push(uLocal);
-        });
-      }
+      const snapU = await getDocs(collection(db, 'igc_usuarios'));
+      snapU.forEach((d) => {
+        const raw = d.data() || {};
+        const { password: _discard, ...perfil } = raw;
+        const correo = String(perfil.email || '').trim().toLowerCase();
+        if (!correo) return;
 
-      const claveCEOGuardada = localStorage.getItem('igc_ceo_custom_password') || '2026';
+        const esCuentaMaestra = CEO_MASTER_EMAILS.includes(correo);
+        if (esCuentaMaestra && 'password' in raw && esCEO) {
+          updateDoc(doc(db, 'igc_usuarios', d.id), { password: deleteField() }).catch(() => {});
+        }
 
-      DIRECTORIO_BASE_DM.forEach((baseU) => {
-        listaCruda.push({
-          ...baseU,
-          password: baseU.rol === 'CEO' ? claveCEOGuardada : '2026',
-          estado: 'ACTIVO',
-          sedeAsignada: 'TODAS',
-          permisoFirma: baseU.rol === 'CEO',
-          firmaImagenBase64:
-            baseU.rol === 'CEO' ? localStorage.getItem('igc_firma_ceo_base64') || '' : ''
-        });
-      });
+        const item = {
+          ...perfil,
+          id: d.id,
+          email: correo,
+          aprobado: esCuentaMaestra ? true : perfil.aprobado === true,
+          rol: esCuentaMaestra ? 'CEO' : perfil.rol || 'TECNICO_CAMPO'
+        };
 
-      const mapaUnicoPorEmail = new Map();
-      listaCruda.forEach((item) => {
-        const correo = String(item.email || '').trim().toLowerCase();
-        if (!correo || correo === 'presidencia@igcintegra.com') return;
-
-        if (!mapaUnicoPorEmail.has(correo)) {
-          mapaUnicoPorEmail.set(correo, { ...item, email: correo });
-        } else {
-          const existente = mapaUnicoPorEmail.get(correo);
-          mapaUnicoPorEmail.set(correo, {
-            ...existente,
-            ...item,
-            id: existente.id || item.id,
-            password:
-              item.password && item.password !== '2026'
-                ? item.password
-                : existente.password || '2026',
-            firmaImagenBase64: item.firmaImagenBase64 || existente.firmaImagenBase64 || '',
-            permisoFirma: Boolean(existente.permisoFirma || item.permisoFirma)
-          });
+        if (item.aprobado === true && item.estado !== 'SUSPENDIDO' && item.estado !== 'PENDIENTE') {
+          aprobados.push(item);
+        } else if (item.estado !== 'SUSPENDIDO' && item.estado !== 'RECHAZADO') {
+          pendientes.push({ ...item, origenColeccion: 'igc_usuarios' });
         }
       });
 
-      const listaUsuariosLimpia = Array.from(mapaUnicoPorEmail.values());
-      setUsuariosRegistrados(listaUsuariosLimpia);
-      localStorage.setItem('igc_usuarios_registrados', JSON.stringify(listaUsuariosLimpia));
-
-      const listaSolicitudes = [];
-      try {
-        const snapS = await getDocs(collection(db, 'igc_solicitudes_usuarios'));
-        snapS.forEach((d) => {
-          const data = d.data();
-          if (data.estado === 'PENDIENTE') {
-            listaSolicitudes.push({ id: d.id, ...data });
-          }
-        });
-      } catch (err) {
-        console.warn('Leyendo solicitudes de almacenamiento local:', err);
+      // Si es CEO, revisar también si quedó alguna solicitud legacy en igc_solicitudes_usuarios
+      if (esCEO) {
+        try {
+          const snapS = await getDocs(collection(db, 'igc_solicitudes_usuarios'));
+          snapS.forEach((d) => {
+            const raw = d.data() || {};
+            const { password: _discard, ...sol } = raw;
+            if (
+              sol.estado === 'PENDIENTE' &&
+              !pendientes.some((p) => p.email === (sol.email || '').toLowerCase()) &&
+              !aprobados.some((a) => a.email === (sol.email || '').toLowerCase())
+            ) {
+              pendientes.push({
+                ...sol,
+                id: d.id,
+                email: (sol.email || '').toLowerCase(),
+                origenColeccion: 'igc_solicitudes_usuarios'
+              });
+            }
+          });
+        } catch {
+          // Ignorar si no existen solicitudes legacy
+        }
       }
 
-      const localesS = JSON.parse(localStorage.getItem('igc_solicitudes_acceso') || '[]');
-      if (Array.isArray(localesS)) {
-        localesS.forEach((sLocal) => {
-          if (
-            sLocal.estado === 'PENDIENTE' &&
-            !listaSolicitudes.some((s) => s.email?.toLowerCase() === sLocal.email?.toLowerCase())
-          ) {
-            listaSolicitudes.push(sLocal);
-          }
-        });
-      }
-
-      setSolicitudesPendientes(listaSolicitudes);
+      setUsuariosRegistrados(aprobados);
+      setSolicitudesPendientes(pendientes);
     } catch (error) {
-      console.error('Error cargando usuarios y solicitudes:', error);
+      console.error('Error cargando directorio de usuarios desde Firestore:', error);
     }
   };
 
   // ============================================================================
-  // CAMBIAR CONTRASEÑA Y DATOS DE CUALQUIER USUARIO (EXCLUSIVO CEO)
+  // GESTIÓN DE FICHA, ROL Y RESTABLECIMIENTO DE CLAVE POR CORREO (EXCLUSIVO CEO)
   // ============================================================================
-  const abrirModalCambiarClave = (usr) => {
-    if (!esCEO) {
-      alert('Acceso restringido: Solo el Presidente / CEO (Ing. Deivy Meléndez) puede modificar claves.');
-      return;
-    }
-    setModalClaveUsuario({
+  const abrirModalFichaUsuario = (usr) => {
+    if (!esCEO) return;
+    setModalFichaUsuario({
       abierto: true,
       usuario: usr,
-      nuevaPassword: usr.password || '',
-      confirmarPassword: usr.password || '',
       nuevoTelefono: usr.telefono || '',
-      nuevaCedula: usr.cedula || ''
+      nuevaCedula: usr.cedula || '',
+      nuevoCargo: usr.cargo || ''
     });
   };
 
-  const guardarNuevaContrasenaUsuario = async (e) => {
+  const guardarFichaUsuarioCEO = async (e) => {
     e.preventDefault();
-    if (!esCEO) return;
+    if (!esCEO || !modalFichaUsuario.usuario) return;
 
-    const {
-      usuario,
-      nuevaPassword,
-      confirmarPassword,
-      nuevoTelefono,
-      nuevaCedula
-    } = modalClaveUsuario;
-
-    if (!usuario) return;
-
-    const passLimpia = String(nuevaPassword || '').trim();
-    if (passLimpia.length < 4) {
-      alert('La nueva contraseña debe tener al menos 4 caracteres.');
-      return;
-    }
-
-    if (passLimpia !== String(confirmarPassword || '').trim()) {
-      alert('La confirmación de la contraseña no coincide.');
-      return;
-    }
-
-    const esCuentaCEO =
-      usuario.rol === 'CEO' ||
-      usuario.email?.toLowerCase() === 'deivy.melendez@igcintegra.com';
-
-    if (esCuentaCEO) {
-      localStorage.setItem('igc_ceo_custom_password', passLimpia);
-    }
-
-    const usuarioActualizado = {
-      ...usuario,
-      password: passLimpia,
-      telefono: nuevoTelefono.trim() || usuario.telefono || '',
-      cedula: nuevaCedula.trim().toUpperCase() || usuario.cedula || '',
+    const usr = modalFichaUsuario.usuario;
+    const cambios = {
+      telefono: modalFichaUsuario.nuevoTelefono.trim(),
+      cedula: modalFichaUsuario.nuevaCedula.trim().toUpperCase(),
+      cargo: modalFichaUsuario.nuevoCargo.trim() || usr.cargo || '',
       updatedAt: new Date().toISOString()
     };
 
-    const nuevaLista = usuariosRegistrados.map((u) =>
-      u.email?.toLowerCase() === usuario.email?.toLowerCase() ? usuarioActualizado : u
-    );
-    setUsuariosRegistrados(nuevaLista);
-    localStorage.setItem('igc_usuarios_registrados', JSON.stringify(nuevaLista));
+    try {
+      await updateDoc(doc(db, 'igc_usuarios', usr.id), cambios);
+      await cargarUsuariosYSolicitudes();
+      setModalFichaUsuario({
+        abierto: false,
+        usuario: null,
+        nuevoTelefono: '',
+        nuevaCedula: '',
+        nuevoCargo: ''
+      });
+      mostrarMensaje(`Ficha corporativa actualizada para ${usr.nombre}.`);
+    } catch (err) {
+      console.error('Error actualizando ficha de usuario:', err);
+      alert('No fue posible actualizar la ficha en Firestore.');
+    }
+  };
 
-    if (usuarioActivo?.email?.toLowerCase() === usuario.email?.toLowerCase()) {
-      const sesionNueva = {
-        ...usuarioActivo,
-        password: passLimpia,
-        telefono: usuarioActualizado.telefono,
-        cedula: usuarioActualizado.cedula
-      };
-      setUsuarioActivo(sesionNueva);
-      localStorage.setItem('igc_session_user', JSON.stringify(sesionNueva));
+  const enviarCorreoRestablecerClaveCEO = async (usr) => {
+    if (!esCEO || !usr?.email) return;
+    try {
+      await sendPasswordResetEmail(auth, usr.email);
+      mostrarMensaje(
+        `Enlace oficial de cambio de contraseña enviado a ${usr.email} vía Firebase Auth.`
+      );
+    } catch (err) {
+      console.error('Error enviando correo de restablecimiento:', err);
+      alert('No se pudo enviar el correo de restablecimiento. Verifica que el correo exista en Firebase Auth.');
+    }
+  };
+
+  const cambiarRolUsuarioDirectorio = async (usr, nuevoRol) => {
+    if (!esCEO || !usr?.id) return;
+    if (CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase())) {
+      alert('Las cuentas maestras de Presidencia conservan permanentemente el rol CEO.');
+      return;
     }
 
     try {
-      const docIdSeguro =
-        usuario.id ||
-        usuario.email.toLowerCase().replace(/[^a-z0-9]/g, '_');
-      await setDoc(doc(db, 'igc_usuarios', docIdSeguro), usuarioActualizado, {
-        merge: true
+      await updateDoc(doc(db, 'igc_usuarios', usr.id), {
+        rol: nuevoRol,
+        updatedAt: new Date().toISOString()
       });
+      setUsuariosRegistrados((prev) =>
+        prev.map((u) => (u.id === usr.id ? { ...u, rol: nuevoRol } : u))
+      );
+      mostrarMensaje(`Rol de ${usr.nombre} actualizado a ${nuevoRol}.`);
     } catch (err) {
-      console.warn('Contraseña guardada localmente:', err);
+      console.error('Error cambiando rol:', err);
     }
-
-    setModalClaveUsuario({
-      abierto: false,
-      usuario: null,
-      nuevaPassword: '',
-      confirmarPassword: '',
-      nuevoTelefono: '',
-      nuevaCedula: ''
-    });
-
-    mostrarMensaje(
-      `🔐 Contraseña y datos actualizados correctamente para ${usuario.nombre} (${usuario.email}).`
-    );
   };
 
   const alternarPermisoFirmaUsuario = async (usr) => {
     if (!esCEO) return;
 
     const esCuentaCEO =
-      usr.rol === 'CEO' ||
-      usr.email?.toLowerCase() === 'deivy.melendez@igcintegra.com';
+      usr.rol === 'CEO' || CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase());
 
     if (esCuentaCEO) {
-      alert('El Presidente / CEO cuenta siempre con autorización permanente de firma.');
+      alert('Presidencia / CEO cuenta siempre con autorización permanente de firma.');
       return;
     }
 
     const nuevoEstadoPermiso = !usr.permisoFirma;
-    const actualizados = usuariosRegistrados.map((u) =>
-      u.email?.toLowerCase() === usr.email?.toLowerCase()
-        ? { ...u, permisoFirma: nuevoEstadoPermiso }
-        : u
-    );
-
-    setUsuariosRegistrados(actualizados);
-    localStorage.setItem('igc_usuarios_registrados', JSON.stringify(actualizados));
 
     try {
-      if (usr.id && !String(usr.id).startsWith('usr-')) {
-        await updateDoc(doc(db, 'igc_usuarios', usr.id), {
-          permisoFirma: nuevoEstadoPermiso
-        });
-      }
-    } catch {
-      // Sincronizado localmente
+      await updateDoc(doc(db, 'igc_usuarios', usr.id), {
+        permisoFirma: nuevoEstadoPermiso,
+        updatedAt: new Date().toISOString()
+      });
+      setUsuariosRegistrados((prev) =>
+        prev.map((u) =>
+          u.id === usr.id ? { ...u, permisoFirma: nuevoEstadoPermiso } : u
+        )
+      );
+      mostrarMensaje(
+        nuevoEstadoPermiso
+          ? `Permiso de firma habilitado para ${usr.nombre}.`
+          : `Permiso de firma revocado para ${usr.nombre}.`
+      );
+    } catch (err) {
+      console.error('Error actualizando permiso de firma:', err);
     }
-
-    mostrarMensaje(
-      nuevoEstadoPermiso
-        ? `Permiso de firma habilitado para ${usr.nombre}.`
-        : `Permiso de firma revocado para ${usr.nombre}.`
-    );
   };
 
   const subirFirmaParaUsuario = (usr, e) => {
@@ -866,125 +1011,129 @@ export default function App() {
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const base64Firma = canvas.toDataURL('image/png');
 
-        if (
-          usr.rol === 'CEO' ||
-          usr.email?.toLowerCase() === 'deivy.melendez@igcintegra.com'
-        ) {
+        if (CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase())) {
           localStorage.setItem('igc_firma_ceo_base64', base64Firma);
         }
 
-        const actualizados = usuariosRegistrados.map((u) =>
-          u.email?.toLowerCase() === usr.email?.toLowerCase()
-            ? { ...u, firmaImagenBase64: base64Firma, permisoFirma: true }
-            : u
-        );
-
-        setUsuariosRegistrados(actualizados);
-        localStorage.setItem('igc_usuarios_registrados', JSON.stringify(actualizados));
-
-        if (usuarioActivo?.email?.toLowerCase() === usr.email?.toLowerCase()) {
-          const sesionActualizada = {
-            ...usuarioActivo,
-            firmaImagenBase64: base64Firma
-          };
-          setUsuarioActivo(sesionActualizada);
-          localStorage.setItem('igc_session_user', JSON.stringify(sesionActualizada));
+        try {
+          await setDoc(
+            doc(db, 'igc_usuarios', usr.id),
+            {
+              firmaImagenBase64: base64Firma,
+              permisoFirma: true,
+              fechaActualizacionFirma: new Date().toISOString()
+            },
+            { merge: true }
+          );
+          setUsuariosRegistrados((prev) =>
+            prev.map((u) =>
+              u.id === usr.id
+                ? { ...u, firmaImagenBase64: base64Firma, permisoFirma: true }
+                : u
+            )
+          );
+          mostrarMensaje(`Firma digital cargada y activada para ${usr.nombre}.`);
+        } catch (err) {
+          console.error('Error guardando firma digital en Firestore:', err);
         }
-
-        mostrarMensaje(`Firma digital cargada y activada para ${usr.nombre}.`);
       };
       img.src = ev.target.result;
     };
     reader.readAsDataURL(file);
   };
 
-  // APROBACIÓN DE SOLICITUDES BLINDADA EXCLUSIVAMENTE PARA EL CEO
-  const aprobarSolicitudUsuario = async (solicitud, rolAsignado = 'ESPECIALISTA') => {
-    if (!esCEO) {
-      alert('Acceso denegado: Únicamente el CEO (deivy.melendez@igcintegra.com) puede aprobar nuevos usuarios.');
-      return;
-    }
+  // ============================================================================
+  // APROBACIÓN Y RECHAZO DE SOLICITUDES ZERO-TRUST (EXCLUSIVO CEO)
+  // ============================================================================
+  const aprobarSolicitudUsuario = async (solicitud) => {
+    if (!esCEO) return;
+
+    const rolElegido =
+      rolesSeleccionadosAprobacion[solicitud.id] ||
+      solicitud.rol ||
+      'TECNICO_CAMPO';
 
     try {
-      const nuevoUsuarioActivo = {
-        ...solicitud,
-        rol: rolAsignado,
-        estado: 'ACTIVO',
-        permisoFirma: false,
-        fechaAprobacion: new Date().toISOString(),
-        aprobadoPor: 'Ing. Deivy Meléndez (CEO)'
-      };
+      const ahoraISO = new Date().toISOString();
 
-      let nuevoId = solicitud.id || 'usr-' + Date.now();
-      try {
-        const refDoc = await addDoc(collection(db, 'igc_usuarios'), nuevoUsuarioActivo);
-        nuevoId = refDoc.id;
-        if (solicitud.id && !String(solicitud.id).startsWith('req-')) {
-          await deleteDoc(doc(db, 'igc_solicitudes_usuarios', solicitud.id));
-        }
-      } catch (e) {
-        console.warn('Sincronizando aprobación en local:', e);
+      if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
+        await setDoc(doc(db, 'igc_usuarios', solicitud.id), {
+          nombre: solicitud.nombre || 'Usuario',
+          cedula: solicitud.cedula || '',
+          fechaNacimiento: solicitud.fechaNacimiento || '',
+          sexo: solicitud.sexo || 'Masculino',
+          direccion: solicitud.direccion || '',
+          telefono: solicitud.telefono || '',
+          email: (solicitud.email || '').toLowerCase(),
+          emailCorporativo: (solicitud.email || '').toLowerCase(),
+          cargo: solicitud.cargo || 'Técnico de Campo',
+          especialidad: solicitud.especialidad || ESPECIALIDADES_TECNICAS[0],
+          rol: rolElegido,
+          aprobado: true,
+          estado: 'ACTIVO',
+          permisoFirma: false,
+          sedeAsignada: 'TODAS',
+          fechaAprobacion: ahoraISO,
+          aprobadoPor: miEmailActual,
+          updatedAt: ahoraISO
+        });
+        await deleteDoc(doc(db, 'igc_solicitudes_usuarios', solicitud.id)).catch(() => {});
+      } else {
+        await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
+          rol: rolElegido,
+          aprobado: true,
+          estado: 'ACTIVO',
+          fechaAprobacion: ahoraISO,
+          aprobadoPor: miEmailActual,
+          updatedAt: ahoraISO,
+          password: deleteField()
+        });
       }
 
-      const actualizadosUsuarios = [
-        ...usuariosRegistrados.filter(
-          (u) => u.email?.toLowerCase() !== nuevoUsuarioActivo.email?.toLowerCase()
-        ),
-        { id: nuevoId, ...nuevoUsuarioActivo }
-      ];
-      setUsuariosRegistrados(actualizadosUsuarios);
-      localStorage.setItem('igc_usuarios_registrados', JSON.stringify(actualizadosUsuarios));
-
-      const actualizadasSolicitudes = solicitudesPendientes.filter(
-        (s) => s.email?.toLowerCase() !== solicitud.email?.toLowerCase()
-      );
-      setSolicitudesPendientes(actualizadasSolicitudes);
-      localStorage.setItem('igc_solicitudes_acceso', JSON.stringify(actualizadasSolicitudes));
-
-      mostrarMensaje(`✅ Usuario ${solicitud.nombre} aprobado exclusivamente por Presidencia (CEO).`);
+      await cargarUsuariosYSolicitudes();
+      mostrarMensaje(`Usuario ${solicitud.nombre} aprobado con rol ${rolElegido}.`);
     } catch (error) {
       console.error('Error al aprobar solicitud:', error);
+      alert('No fue posible aprobar la solicitud en Firestore.');
     }
   };
 
   const rechazarSolicitudUsuario = async (solicitud) => {
-    if (!esCEO) {
-      alert('Acceso denegado: Únicamente el CEO (deivy.melendez@igcintegra.com) puede rechazar solicitudes.');
-      return;
-    }
+    if (!esCEO) return;
 
     try {
-      if (solicitud.id && !String(solicitud.id).startsWith('req-')) {
+      if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
         await deleteDoc(doc(db, 'igc_solicitudes_usuarios', solicitud.id)).catch(() => {});
+      } else {
+        await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
+          aprobado: false,
+          estado: 'RECHAZADO',
+          updatedAt: new Date().toISOString()
+        });
       }
-
-      const restantes = solicitudesPendientes.filter(
-        (s) => s.email?.toLowerCase() !== solicitud.email?.toLowerCase()
-      );
-      setSolicitudesPendientes(restantes);
-      localStorage.setItem('igc_solicitudes_acceso', JSON.stringify(restantes));
 
       await registrarAuditoriaBorrado({
         modulo: 'Control de Usuarios (CEO)',
         tipoRegistro: 'Solicitud de Acceso Rechazada',
         codigo: solicitud.cedula || 'S/C',
-        nombre: solicitud.nombre,
-        detalle: `Solicitud del correo ${solicitud.email} rechazada y eliminada`,
+        nombre: solicitud.nombre || solicitud.email,
+        detalle: `Solicitud del correo ${solicitud.email} rechazada por Presidencia`,
         usuario: usuarioActivo
       });
 
-      mostrarMensaje(`Solicitud de ${solicitud.nombre} rechazada y registrada en auditoría.`);
+      await cargarUsuariosYSolicitudes();
+      mostrarMensaje(`Solicitud de ${solicitud.nombre} rechazada y auditada.`);
     } catch (error) {
       console.error('Error al rechazar solicitud:', error);
     }
   };
 
+  // ============================================================================
+  // CREACIÓN DIRECTA DE USUARIO EN FIREBASE AUTH SIN CERRAR SESIÓN DEL CEO
+  // ============================================================================
   const crearUsuarioDirectoCEO = async (e) => {
     e.preventDefault();
-    if (!esCEO) {
-      alert('Solo el Presidente / CEO puede crear usuarios directamente.');
-      return;
-    }
+    if (!esCEO) return;
 
     if (
       !nuevoUsuarioCEO.nombre.trim() ||
@@ -993,42 +1142,62 @@ export default function App() {
       !nuevoUsuarioCEO.direccion.trim() ||
       !nuevoUsuarioCEO.telefono.trim() ||
       !nuevoUsuarioCEO.email.trim() ||
-      !nuevoUsuarioCEO.password.trim() ||
+      !nuevoUsuarioCEO.passwordTemporal ||
       !nuevoUsuarioCEO.cargo.trim()
     ) {
-      alert('Por favor completa todos los campos obligatorios de la ficha personal y técnica.');
+      alert('Por favor completa todos los campos obligatorios.');
       return;
     }
 
-    const fichaCompleta = {
-      ...nuevoUsuarioCEO,
-      nombre: nuevoUsuarioCEO.nombre.trim(),
-      cedula: nuevoUsuarioCEO.cedula.trim().toUpperCase(),
-      direccion: nuevoUsuarioCEO.direccion.trim(),
-      telefono: nuevoUsuarioCEO.telefono.trim(),
-      email: nuevoUsuarioCEO.email.trim().toLowerCase(),
-      password: nuevoUsuarioCEO.password.trim(),
-      cargo: nuevoUsuarioCEO.cargo.trim(),
-      estado: 'ACTIVO',
-      fechaCreacion: new Date().toISOString(),
-      creadoPor: usuarioActivo.nombre
-    };
+    if (nuevoUsuarioCEO.passwordTemporal.length < 6) {
+      alert('La contraseña inicial en Firebase Auth debe tener al menos 6 caracteres.');
+      return;
+    }
+
+    setCreandoUsuarioDirecto(true);
 
     try {
-      let idGenerado = 'usr-' + Date.now();
-      try {
-        const docRef = await addDoc(collection(db, 'igc_usuarios'), fichaCompleta);
-        idGenerado = docRef.id;
-      } catch (err) {
-        console.warn('Guardando usuario directo en almacenamiento local:', err);
-      }
+      const secondaryAppName = 'igcSecondaryAdminCreator';
+      const existingSecondary = getApps().find((a) => a.name === secondaryAppName);
+      const secondaryApp =
+        existingSecondary || initializeApp(auth.app.options, secondaryAppName);
+      const secondaryAuth = getAuth(secondaryApp);
 
-      const nuevaLista = [
-        ...usuariosRegistrados.filter((u) => u.email?.toLowerCase() !== fichaCompleta.email),
-        { id: idGenerado, ...fichaCompleta }
-      ];
-      setUsuariosRegistrados(nuevaLista);
-      localStorage.setItem('igc_usuarios_registrados', JSON.stringify(nuevaLista));
+      const emailLimpio = nuevoUsuarioCEO.email.trim().toLowerCase();
+      const credNuevo = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        emailLimpio,
+        nuevoUsuarioCEO.passwordTemporal
+      );
+      const nuevoUid = credNuevo.user.uid;
+      await signOut(secondaryAuth);
+
+      const ahoraISO = new Date().toISOString();
+      // Se guarda en Firestore SIN contraseña en texto plano
+      const fichaFirestore = {
+        uid: nuevoUid,
+        nombre: nuevoUsuarioCEO.nombre.trim(),
+        cedula: nuevoUsuarioCEO.cedula.trim().toUpperCase(),
+        fechaNacimiento: nuevoUsuarioCEO.fechaNacimiento,
+        sexo: nuevoUsuarioCEO.sexo,
+        direccion: nuevoUsuarioCEO.direccion.trim(),
+        telefono: nuevoUsuarioCEO.telefono.trim(),
+        email: emailLimpio,
+        emailCorporativo: emailLimpio,
+        cargo: nuevoUsuarioCEO.cargo.trim(),
+        especialidad: nuevoUsuarioCEO.especialidad,
+        rol: CEO_MASTER_EMAILS.includes(emailLimpio) ? 'CEO' : nuevoUsuarioCEO.rol,
+        aprobado: true,
+        estado: 'ACTIVO',
+        sedeAsignada: nuevoUsuarioCEO.sedeAsignada || 'TODAS',
+        permisoFirma: Boolean(nuevoUsuarioCEO.permisoFirma),
+        creadoPor: miEmailActual,
+        createdAt: ahoraISO,
+        updatedAt: ahoraISO
+      };
+
+      await setDoc(doc(db, 'igc_usuarios', nuevoUid), fichaFirestore);
+      await cargarUsuariosYSolicitudes();
 
       setNuevoUsuarioCEO({
         nombre: '',
@@ -1038,223 +1207,227 @@ export default function App() {
         direccion: '',
         telefono: '',
         email: '',
-        password: '',
+        passwordTemporal: '',
         cargo: '',
         especialidad: ESPECIALIDADES_TECNICAS[0],
-        rol: 'ESPECIALISTA',
+        rol: 'TECNICO_CAMPO',
         sedeAsignada: 'TODAS',
         permisoFirma: false
       });
 
       setTabUsuarios('DIRECTORIO');
-      mostrarMensaje(`Usuario ${fichaCompleta.nombre} creado y activado directamente.`);
+      mostrarMensaje(
+        `Cuenta Firebase Auth y perfil aprobado creados para ${fichaFirestore.nombre}.`
+      );
     } catch (error) {
-      console.error('Error creando usuario:', error);
+      console.error('Error creando usuario en Firebase Auth:', error);
+      alert(
+        error?.code === 'auth/email-already-in-use'
+          ? 'Ese correo ya existe en Firebase Authentication. Aprueba su perfil en Solicitudes o Directorio.'
+          : 'Error creando usuario en Firebase Authentication: ' + (error?.message || error)
+      );
+    } finally {
+      setCreandoUsuarioDirecto(false);
     }
   };
 
   const eliminarUsuarioDirectorio = async (usr) => {
     if (!esCEO) return;
 
-    if (usr.email?.toLowerCase() === 'deivy.melendez@igcintegra.com') {
-      alert(
-        'Tu cuenta principal (deivy.melendez@igcintegra.com) es la cuenta maestra del CEO y está protegida.'
-      );
+    if (CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase())) {
+      alert('Las cuentas maestras de Presidencia (CEO) están protegidas contra revocación.');
       return;
     }
-    if (!window.confirm(`¿Seguro que deseas eliminar o revocar el acceso a ${usr.nombre} (${usr.email})?`))
+
+    if (
+      !window.confirm(
+        `¿Seguro que deseas revocar inmediatamente el acceso de ${usr.nombre} (${usr.email})?`
+      )
+    ) {
       return;
+    }
 
     try {
-      if (usr.id && !String(usr.id).startsWith('usr-')) {
-        try {
-          await deleteDoc(doc(db, 'igc_usuarios', usr.id));
-        } catch (e) {
-          console.warn(e);
-        }
-      }
-      const filtrados = usuariosRegistrados.filter(
-        (u) => u.email?.toLowerCase() !== usr.email?.toLowerCase()
-      );
-      setUsuariosRegistrados(filtrados);
-      localStorage.setItem('igc_usuarios_registrados', JSON.stringify(filtrados));
+      await updateDoc(doc(db, 'igc_usuarios', usr.id), {
+        aprobado: false,
+        estado: 'SUSPENDIDO',
+        updatedAt: new Date().toISOString()
+      });
 
       await registrarAuditoriaBorrado({
-        modulo: 'Directorio de Usuarios',
-        tipoRegistro: 'Usuario Revocado',
+        modulo: 'Directorio de Usuarios (CEO)',
+        tipoRegistro: 'Usuario Suspendido / Revocado',
         codigo: usr.cedula || usr.rol || 'USR',
         nombre: usr.nombre,
-        detalle: `Acceso revocado al correo ${usr.email} (${usr.cargo})`,
+        detalle: `Acceso revocado en Zero-Trust al correo ${usr.email} (${usr.cargo || usr.rol})`,
         usuario: usuarioActivo
       });
 
-      mostrarMensaje(`Registro de ${usr.nombre} eliminado y guardado en la Bitácora de Auditoría.`);
+      await cargarUsuariosYSolicitudes();
+      mostrarMensaje(`Acceso revocado para ${usr.nombre} y registrado en Bitácora Forense.`);
     } catch (error) {
-      console.error('Error eliminando usuario:', error);
+      console.error('Error revocando usuario:', error);
     }
   };
 
   // ============================================================================
-  // CHAT INTERNO CORPORATIVO EN TIEMPO REAL
-  // ============================================================================
-  const construirClaveSalaPrivada = (emailA, emailB) => {
-    const par = [String(emailA || '').toLowerCase(), String(emailB || '').toLowerCase()].sort();
-    return `DM_${par[0]}__${par[1]}`;
-  };
-
-  const cargarMensajesChat = async () => {
-    const lista = [];
-    try {
-      const snap = await getDocs(collection(db, 'igc_chat_messages'));
-      snap.forEach((d) => lista.push({ id: d.id, ...d.data() }));
-    } catch {
-      // Fallback local
-    }
-
-    const locales = JSON.parse(localStorage.getItem('igc_chat_cache_v1') || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (!lista.some((m) => m.id === loc.id)) lista.push(loc);
-      });
-    }
-
-    if (lista.length === 0) {
-      const semillaChat = [
-        {
-          id: 'msg-seed-1',
-          canal: 'CANAL_GENERAL',
-          esPrivado: false,
-          autor: 'Ing. Deivy Meléndez',
-          autorEmail: 'deivy.melendez@igcintegra.com',
-          cargo: 'Presidente / CEO',
-          texto:
-            'Bienvenidos al Chat Interno Corporativo de IGC INTEGRA, C.A. Desde aquí coordinamos en tiempo real operaciones de campo, presupuestos y sedes hospitalarias.',
-          fechaHora: new Date().toLocaleTimeString('es-VE', {
-            hour: '2-digit',
-            minute: '2-digit'
-          }),
-          timestamp: Date.now()
-        }
-      ];
-      setMensajesChat(semillaChat);
-      localStorage.setItem('igc_chat_cache_v1', JSON.stringify(semillaChat));
-    } else {
-      lista.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-      setMensajesChat(lista);
-      localStorage.setItem('igc_chat_cache_v1', JSON.stringify(lista));
-    }
-  };
-
-  const enviarMensajeChatInterno = async (e) => {
-    e.preventDefault();
-    if (!textoMensajeChat.trim()) return;
-
-    const esDM = modoChatPC === 'PRIVADO_DM';
-    const claveCanal = esDM
-      ? construirClaveSalaPrivada(miEmailActual, destinatarioDM?.email)
-      : canalChatActivo;
-
-    const nuevoMsg = {
-      id: 'msg-' + Date.now(),
-      canal: claveCanal,
-      esPrivado: esDM,
-      autor: miNombreActual,
-      autorEmail: miEmailActual,
-      cargo: usuarioActivo?.cargo || 'Directivo',
-      destinatarioNombre: esDM ? destinatarioDM?.nombre : 'Grupo',
-      destinatarioEmail: esDM ? destinatarioDM?.email?.toLowerCase() : '',
-      sedeContexto: sedeActivaId,
-      texto: textoMensajeChat.trim(),
-      fechaHora: new Date().toLocaleTimeString('es-VE', {
-        hour: '2-digit',
-        minute: '2-digit'
-      }),
-      timestamp: Date.now()
-    };
-
-    const actualizados = [...mensajesChat, nuevoMsg];
-    setMensajesChat(actualizados);
-    localStorage.setItem('igc_chat_cache_v1', JSON.stringify(actualizados));
-    setTextoMensajeChat('');
-
-    try {
-      await addDoc(collection(db, 'igc_chat_messages'), nuevoMsg);
-    } catch {
-      // Sincronizado localmente
-    }
-  };
-
-  const mensajesVisiblesPC = (mensajesChat || []).filter((m) => {
-    if (modoChatPC === 'GRUPAL') {
-      return !m.esPrivado && (m.canal || 'CANAL_GENERAL') === canalChatActivo;
-    }
-    const claveEsperada = construirClaveSalaPrivada(miEmailActual, destinatarioDM?.email);
-    if (m.canal === claveEsperada) return true;
-
-    const autorEm = String(m.autorEmail || '').toLowerCase();
-    const destEm = String(m.destinatarioEmail || '').toLowerCase();
-    const targetEm = String(destinatarioDM?.email || '').toLowerCase();
-
-    return (
-      m.esPrivado &&
-      ((autorEm === miEmailActual && destEm === targetEm) ||
-        (autorEm === targetEm && destEm === miEmailActual))
-    );
-  });
-
-  // ============================================================================
-  // RESPALDO Y RESTAURACIÓN MAESTRA JSON
+  // RESPALDO MAESTRO JSON (EXCLUSIVO DENTRO DEL PANEL CEO)
   // ============================================================================
   const exportarBackupJSON = () => {
+    if (!esCEO) return;
+
+    const snapshotSeguro = {};
+    try {
+      Object.entries({ ...localStorage }).forEach(([k, v]) => {
+        if (
+          !k.startsWith('firebase:') &&
+          !k.includes('password') &&
+          !k.includes('session_user') &&
+          !k.includes('usuarios_registrados')
+        ) {
+          snapshotSeguro[k] = v;
+        }
+      });
+    } catch {
+      // Ignorar
+    }
+
     const backup = {
-      sistema: 'IGC INTEGRA CMMS-ERP v2.0',
+      sistema: 'IGC INTEGRA CMMS-ERP v2.0 (Zero-Trust)',
       rif: 'J-507899632',
       fechaRespaldo: new Date().toISOString(),
-      generadoPor: usuarioActivo?.nombre,
-      usuarios: usuariosRegistrados,
+      generadoPor: usuarioActivo?.email,
+      usuariosAprobados: usuariosRegistrados,
       bitacoraAuditoria: bitacoraBorrados,
-      localStorageSnapshot: { ...localStorage }
+      cacheOperativoLocal: snapshotSeguro
     };
+
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `RESPALDO_MAESTRO_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `RESPALDO_CEO_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    mostrarMensaje('Respaldo Maestro JSON descargado correctamente.');
+    mostrarMensaje('Respaldo Maestro JSON descargado por Presidencia (CEO).');
   };
 
-  const importarBackupJSON = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      try {
-        const contenido = JSON.parse(ev.target.result);
-        if (contenido.localStorageSnapshot) {
-          Object.entries(contenido.localStorageSnapshot).forEach(([k, v]) => {
-            if (k !== 'igc_session_user') {
-              localStorage.setItem(k, v);
-            }
-          });
-        }
-        if (Array.isArray(contenido.usuarios)) {
-          setUsuariosRegistrados(contenido.usuarios);
-          localStorage.setItem('igc_usuarios_registrados', JSON.stringify(contenido.usuarios));
-        }
-        mostrarMensaje('Respaldo Maestro restaurado con éxito.');
-      } catch {
-        alert('Archivo JSON inválido.');
-      }
-    };
-    reader.readAsText(file);
-  };
-
-  const cerrarSesion = () => {
-    localStorage.removeItem('igc_session_user');
+  const cerrarSesion = async () => {
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error('Error al cerrar sesión:', err);
+    }
     setUsuarioActivo(null);
+    setModalUsuariosAbierto(false);
+    setChatAbierto(false);
   };
+
+  // ============================================================================
+  // DEFINICIÓN RBAC DE MÓDULOS CORPORATIVOS
+  // ============================================================================
+  const MENU_MODULOS_COMPLETO = [
+    {
+      id: 'MOD_1_BI',
+      titulo: '1. Inteligencia de Negocios y Finanzas',
+      icono: LayoutDashboard,
+      soloFinanzas: true,
+      visibleContadora: true
+    },
+    {
+      id: 'MOD_2_ZONAS',
+      titulo: '2. Clientes, Sedes y Arquitectura',
+      icono: Building2,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_3_EQUIPOS',
+      titulo: '3. Parque Tecnológico y Stickers QR',
+      icono: Cpu,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_4_OTS',
+      titulo: '4. Centro de Operaciones y OTs',
+      icono: ClipboardList,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_5_PREVENTIVOS',
+      titulo: '5. Ingeniería de Confiabilidad',
+      icono: ShieldAlert,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_6_COMERCIAL',
+      titulo: '6. Gestión Comercial, APU e Informes',
+      icono: Calculator,
+      soloFinanzas: true,
+      visibleContadora: true
+    },
+    {
+      id: 'MOD_7_SENIAT',
+      titulo: '7. Administración y Tributos SENIAT',
+      icono: Landmark,
+      soloFinanzas: true,
+      visibleContadora: true
+    },
+    {
+      id: 'MOD_8_RECURSOS',
+      titulo: '8. Proveedores, Kardex y RRHH',
+      icono: PackageSearch,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_9_MOVIL',
+      titulo: '9. Terminal Móvil de Campo (PWA)',
+      icono: Smartphone,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_10_HELPDESK',
+      titulo: '10. Mesa de Ayuda QR y SLA Cliente',
+      icono: QrCode,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_11_INGENIERIA',
+      titulo: '11. Ingeniería HVAC (BTU) y Gases',
+      icono: Wind,
+      soloFinanzas: false,
+      visibleContadora: false
+    },
+    {
+      id: 'MOD_12_VENTAS',
+      titulo: '12. Ventas de Equipos y Catálogo',
+      icono: ShoppingBag,
+      soloFinanzas: true,
+      visibleContadora: true
+    }
+  ];
+
+  const MENU_MODULOS = MENU_MODULOS_COMPLETO.filter((m) => {
+    if (esCEO) return true;
+    if (usuarioActivo?.rol === 'CONTADORA_SENIAT') return m.visibleContadora;
+    if (usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS') {
+      return m.visibleContadora || m.id === 'MOD_2_ZONAS' || m.id === 'MOD_8_RECURSOS';
+    }
+    return !m.soloFinanzas;
+  });
+
+  useEffect(() => {
+    if (!usuarioEstaAprobado || MENU_MODULOS.length === 0) return;
+    if (!MENU_MODULOS.some((m) => m.id === moduloActivo)) {
+      setModuloActivo(MENU_MODULOS[0].id);
+    }
+  }, [usuarioEstaAprobado, usuarioActivo?.rol, moduloActivo]);
 
   // ============================================================================
   // PUERTA 1: VITRINA PÚBLICA EXTERNA (catalogo.igcintegra.com o ?catalogo=publico)
@@ -1317,7 +1490,7 @@ export default function App() {
             <Suspense
               fallback={
                 <div style={{ padding: '40px', textAlign: 'center', fontWeight: '700' }}>
-                  Cargando Catálogo Digital de Equipos IGC INTEGRA...
+                  Cargando Catálogo Público IGC INTEGRA...
                 </div>
               }
             >
@@ -1329,33 +1502,208 @@ export default function App() {
     );
   }
 
-  // Pantalla de Inicio de Sesión si no hay sesión activa
+  // Pantalla de verificación inicial de Firebase Auth
+  if (cargandoSesionAuth) {
+    return (
+      <div
+        style={{
+          minHeight: '100dvh',
+          background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+          color: '#ffffff',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '14px',
+          fontFamily: 'system-ui, sans-serif'
+        }}
+      >
+        <CorporateLogo height={64} />
+        <div style={{ fontSize: '14px', fontWeight: '700', color: '#bae6fd' }}>
+          Verificando sesión segura Zero-Trust en Firebase Authentication...
+        </div>
+      </div>
+    );
+  }
+
+  // Pantalla de Inicio de Sesión si no hay sesión autenticada
   if (!usuarioActivo) {
     return (
-      <LoginPortal
-        onLoginSuccess={(usr) => {
-          setUsuarioActivo(usr);
-          const host = window.location.hostname.toLowerCase();
-          const esContadoraLogin =
-            usr?.rol === 'ADMINISTRACION_FINANZAS' ||
-            usr?.rol === 'CONTADORA_SENIAT' ||
-            usr?.email?.toLowerCase() === 'contabilidad@igcintegra.com';
+      <div>
+        {avisoCierreInactividad && (
+          <div
+            style={{
+              backgroundColor: '#7f1d1d',
+              color: '#ffffff',
+              padding: '10px 18px',
+              textAlign: 'center',
+              fontSize: '12.5px',
+              fontWeight: '700',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px'
+            }}
+          >
+            <Clock size={16} />
+            <span>{avisoCierreInactividad}</span>
+          </div>
+        )}
+        <LoginPortal
+          onLoginSuccess={() => {
+            setAvisoCierreInactividad('');
+            const host = window.location.hostname.toLowerCase();
+            if (host.startsWith('appmovil.') || host.includes('appmovil')) {
+              setVistaMovilPantallaCompleta(true);
+            } else if (host.startsWith('app.') && window.innerWidth >= 768) {
+              setVistaMovilPantallaCompleta(false);
+            } else if (window.innerWidth < 768) {
+              setVistaMovilPantallaCompleta(true);
+            }
+          }}
+        />
+      </div>
+    );
+  }
 
-          if (esContadoraLogin) {
-            setVistaMovilPantallaCompleta(false);
-            setModuloActivo('MOD_7_SENIAT');
-            return;
-          }
+  // ============================================================================
+  // BLOQUEO ESTRICTO ZERO-TRUST MIENTRAS aprobado !== true (CERO LECTURAS FIRESTORE)
+  // ============================================================================
+  if (usuarioActivo.aprobado !== true || usuarioActivo.estado === 'SUSPENDIDO') {
+    const fueSuspendido =
+      usuarioActivo.estado === 'SUSPENDIDO' || usuarioActivo.estado === 'RECHAZADO';
 
-          if (host.startsWith('appmovil.') || host.includes('appmovil')) {
-            setVistaMovilPantallaCompleta(true);
-          } else if (host.startsWith('app.') && window.innerWidth >= 768) {
-            setVistaMovilPantallaCompleta(false);
-          } else if (window.innerWidth < 768) {
-            setVistaMovilPantallaCompleta(true);
-          }
+    return (
+      <div
+        style={{
+          minHeight: '100dvh',
+          background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #0f172a 100%)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '20px',
+          fontFamily: 'system-ui, -apple-system, sans-serif'
         }}
-      />
+      >
+        <div
+          style={{
+            width: '100%',
+            maxWidth: '520px',
+            backgroundColor: '#ffffff',
+            borderRadius: '18px',
+            overflow: 'hidden',
+            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.55)',
+            border: '2px solid #0284c7'
+          }}
+        >
+          <div
+            style={{
+              background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)',
+              color: '#ffffff',
+              padding: '24px',
+              textAlign: 'center',
+              borderBottom: '4px solid #f59e0b'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '12px' }}>
+              <CorporateLogo height={56} />
+            </div>
+            <h2 style={{ margin: 0, fontSize: '19px', fontWeight: '800' }}>
+              Acceso pendiente de aprobación por Presidencia
+            </h2>
+            <p style={{ margin: '6px 0 0 0', fontSize: '12px', color: '#bae6fd' }}>
+              Control de Acceso Zero-Trust • IGC INTEGRA, C.A.
+            </p>
+          </div>
+
+          <div style={{ padding: '26px', textAlign: 'center' }}>
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: '56px',
+                height: '56px',
+                borderRadius: '999px',
+                backgroundColor: fueSuspendido ? '#fef2f2' : '#fffbeb',
+                color: fueSuspendido ? '#dc2626' : '#d97706',
+                marginBottom: '14px'
+              }}
+            >
+              <Lock size={28} />
+            </div>
+
+            <div
+              style={{
+                fontSize: '15px',
+                fontWeight: '800',
+                color: '#0f172a',
+                marginBottom: '8px'
+              }}
+            >
+              {fueSuspendido
+                ? 'Tu cuenta no cuenta con autorización activa'
+                : 'Acceso pendiente de aprobación por Presidencia'}
+            </div>
+
+            <p
+              style={{
+                fontSize: '13px',
+                color: '#475569',
+                lineHeight: '1.55',
+                margin: '0 0 18px 0'
+              }}
+            >
+              Tu cuenta <strong>{usuarioActivo.email}</strong> ha sido autenticada en Firebase, pero aún requiere autorización expresa de Presidencia (CEO) para acceder a los módulos operativos o financieros de IGC INTEGRA.
+            </p>
+
+            <div
+              style={{
+                backgroundColor: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: '10px',
+                padding: '12px',
+                fontSize: '12px',
+                color: '#334155',
+                marginBottom: '20px',
+                textAlign: 'left'
+              }}
+            >
+              <div>
+                <strong>Solicitante:</strong> {usuarioActivo.nombre || 'Registrado'}
+              </div>
+              <div>
+                <strong>Rol inicial asignado:</strong> {usuarioActivo.rol || 'TECNICO_CAMPO'}
+              </div>
+              <div>
+                <strong>Estado actual:</strong> {usuarioActivo.estado || 'PENDIENTE'}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={cerrarSesion}
+              style={{
+                width: '100%',
+                padding: '12px 18px',
+                backgroundColor: '#dc2626',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '10px',
+                fontSize: '13.5px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px'
+              }}
+            >
+              <LogOut size={16} /> Cerrar Sesión
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -1375,7 +1723,9 @@ export default function App() {
     selectedZoneId: sedeActivaId,
     usuarioActivo,
     currentUser: usuarioActivo,
+    usuariosDirectorio: usuariosRegistrados,
     esRolContable,
+    esRolFinanciero,
     esCEO,
     registrarAuditoriaBorrado,
     onSedesChange: cargarSedesGlobales
@@ -1393,7 +1743,8 @@ export default function App() {
           backgroundColor: '#f8fafc',
           display: 'flex',
           flexDirection: 'column',
-          fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+          fontFamily:
+            'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
         }}
       >
         <EscudoAntiPantallaBlanca>
@@ -1422,87 +1773,8 @@ export default function App() {
   }
 
   // ============================================================================
-  // PUERTA 3: PANEL CORPORATIVO ERP DE ESCRITORIO (app.igcintegra.com — 12 MÓDULOS)
+  // PUERTA 3: PANEL CORPORATIVO ERP DE ESCRITORIO (app.igcintegra.com)
   // ============================================================================
-  const MENU_MODULOS_COMPLETO = [
-    {
-      id: 'MOD_1_BI',
-      titulo: '1. Inteligencia de Negocios y Finanzas',
-      icono: LayoutDashboard,
-      visibleContadora: true
-    },
-    {
-      id: 'MOD_2_ZONAS',
-      titulo: '2. Clientes, Sedes y Arquitectura',
-      icono: Building2,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_3_EQUIPOS',
-      titulo: '3. Parque Tecnológico y Stickers QR',
-      icono: Cpu,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_4_OTS',
-      titulo: '4. Centro de Operaciones y OTs',
-      icono: ClipboardList,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_5_PREVENTIVOS',
-      titulo: '5. Ingeniería de Confiabilidad',
-      icono: ShieldAlert,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_6_COMERCIAL',
-      titulo: '6. Gestión Comercial, APU e Informes',
-      icono: Calculator,
-      visibleContadora: true
-    },
-    {
-      id: 'MOD_7_SENIAT',
-      titulo: '7. Administración y Tributos SENIAT',
-      icono: Landmark,
-      visibleContadora: true
-    },
-    {
-      id: 'MOD_8_RECURSOS',
-      titulo: '8. Proveedores, Kardex y RRHH',
-      icono: PackageSearch,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_9_MOVIL',
-      titulo: '9. Terminal Móvil de Campo (PWA)',
-      icono: Smartphone,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_10_HELPDESK',
-      titulo: '10. Mesa de Ayuda QR y SLA Cliente',
-      icono: QrCode,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_11_INGENIERIA',
-      titulo: '11. Ingeniería HVAC (BTU) y Gases',
-      icono: Wind,
-      visibleContadora: false
-    },
-    {
-      id: 'MOD_12_VENTAS',
-      titulo: '12. Ventas de Equipos y Catálogo',
-      icono: ShoppingBag,
-      visibleContadora: true
-    }
-  ];
-
-  const MENU_MODULOS = esRolContable
-    ? MENU_MODULOS_COMPLETO.filter((m) => m.visibleContadora)
-    : MENU_MODULOS_COMPLETO;
-
   return (
     <div
       className="app-shell-root"
@@ -1510,11 +1782,12 @@ export default function App() {
         display: 'flex',
         minHeight: '100vh',
         backgroundColor: '#f1f5f9',
-        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        fontFamily:
+          'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
         color: '#0f172a'
       }}
     >
-      {/* MOTOR GLOBAL DE IMPRESIÓN PDF LIMPIA PARA TODOS LOS 12 MÓDULOS */}
+      {/* MOTOR GLOBAL DE IMPRESIÓN PDF LIMPIA */}
       <style>{`
         @media print {
           html, body, #root, .app-shell-root, .app-shell-body, .app-shell-main {
@@ -1672,7 +1945,7 @@ export default function App() {
                   marginBottom: '2px'
                 }}
               >
-                {usuarioActivo.cargo} ({usuarioActivo.rol})
+                {usuarioActivo.cargo || 'Personal Autorizado'} ({usuarioActivo.rol})
               </div>
               <div
                 style={{
@@ -1681,7 +1954,7 @@ export default function App() {
                   marginBottom: '10px'
                 }}
               >
-                {usuarioActivo.email || 'deivy.melendez@igcintegra.com'}
+                {usuarioActivo.email}
               </div>
               <button
                 onClick={cerrarSesion}
@@ -1822,50 +2095,7 @@ export default function App() {
             )}
 
             <button
-              onClick={() => setModuloActivo('MOD_6_COMERCIAL')}
-              style={{
-                padding: '8px 12px',
-                backgroundColor: '#7c3aed',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-              title="Ir directo a Módulo 6: Propuestas Comerciales, Partidas APU e Informes"
-            >
-              <Calculator size={15} /> Propuestas / APU
-            </button>
-
-            <button
-              onClick={() => setModuloActivo('MOD_7_SENIAT')}
-              style={{
-                padding: '8px 12px',
-                backgroundColor: '#0f766e',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-              title="Ir directo a Módulo 7: Administración Fiscal SENIAT, Facturas y Libro de Gastos"
-            >
-              <Landmark size={15} /> Tributos SENIAT
-            </button>
-
-            <button
-              onClick={() => {
-                cargarMensajesChat();
-                setChatAbierto(!chatAbierto);
-              }}
+              onClick={() => setChatAbierto(!chatAbierto)}
               style={{
                 padding: '8px 14px',
                 backgroundColor: '#0284c7',
@@ -1880,7 +2110,7 @@ export default function App() {
                 gap: '6px'
               }}
             >
-              <MessageSquare size={15} /> Chat / DMs ({(mensajesChat || []).length})
+              <MessageSquare size={15} /> Chat Interno ({conteoMensajesChat})
             </button>
 
             {esCEO && (
@@ -1922,49 +2152,6 @@ export default function App() {
                 )}
               </button>
             )}
-
-            <button
-              onClick={exportarBackupJSON}
-              style={{
-                padding: '8px 12px',
-                backgroundColor: '#f1f5f9',
-                color: '#334155',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '600',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-            >
-              <Download size={14} /> Backup JSON
-            </button>
-
-            <label
-              style={{
-                padding: '8px 12px',
-                backgroundColor: '#f1f5f9',
-                color: '#334155',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '600',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-            >
-              <Upload size={14} /> Restaurar
-              <input
-                type="file"
-                accept=".json"
-                onChange={importarBackupJSON}
-                style={{ display: 'none' }}
-              />
-            </label>
           </div>
         </header>
 
@@ -2009,7 +2196,7 @@ export default function App() {
                 </div>
               }
             >
-              {moduloActivo === 'MOD_1_BI' && (
+              {moduloActivo === 'MOD_1_BI' && esRolFinanciero && (
                 <ExecutiveDashboard {...propsUniversalesModulo} />
               )}
               {moduloActivo === 'MOD_2_ZONAS' && <ZoneBuilder {...propsUniversalesModulo} />}
@@ -2020,7 +2207,7 @@ export default function App() {
               {moduloActivo === 'MOD_5_PREVENTIVOS' && (
                 <PreventiveAlerts {...propsUniversalesModulo} />
               )}
-              {moduloActivo === 'MOD_6_COMERCIAL' && (
+              {moduloActivo === 'MOD_6_COMERCIAL' && esRolFinanciero && (
                 <BudgetsPortal
                   key="MOD_6_COMERCIAL"
                   {...propsUniversalesModulo}
@@ -2028,7 +2215,7 @@ export default function App() {
                   initialTab="comercial"
                 />
               )}
-              {moduloActivo === 'MOD_7_SENIAT' && (
+              {moduloActivo === 'MOD_7_SENIAT' && esRolFinanciero && (
                 <BudgetsPortal
                   key="MOD_7_SENIAT"
                   {...propsUniversalesModulo}
@@ -2057,7 +2244,7 @@ export default function App() {
               {moduloActivo === 'MOD_11_INGENIERIA' && (
                 <EngineeringCalculators {...propsUniversalesModulo} />
               )}
-              {moduloActivo === 'MOD_12_VENTAS' && (
+              {moduloActivo === 'MOD_12_VENTAS' && esRolFinanciero && (
                 <SalesCatalogPortal {...propsUniversalesModulo} />
               )}
             </Suspense>
@@ -2065,286 +2252,21 @@ export default function App() {
         </main>
       </div>
 
-      {/* ========================================================================
-          PANEL FLOTANTE DE CHAT INTERNO (GRUPAL + MENSAJES PRIVADOS 1 A 1)
-         ======================================================================== */}
-      {chatAbierto && (
-        <div
-          className="no-print"
-          style={{
-            position: 'fixed',
-            right: '20px',
-            bottom: '20px',
-            width: '390px',
-            height: '550px',
-            backgroundColor: '#ffffff',
-            borderRadius: '16px',
-            border: '2px solid #0f172a',
-            boxShadow: '0 20px 40px rgba(0,0,0,0.35)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            zIndex: 9998
-          }}
-        >
-          <div
-            style={{
-              background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)',
-              color: '#ffffff',
-              padding: '12px 16px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center'
-            }}
-          >
-            <div>
-              <div style={{ fontSize: '13.5px', fontWeight: '900' }}>
-                💬 Chat Interno — IGC INTEGRA
-              </div>
-              <div style={{ fontSize: '10.5px', color: '#93c5fd' }}>
-                Canales Grupales y Mensajes Privados (1 a 1)
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button
-                onClick={cargarMensajesChat}
-                style={{
-                  background: 'rgba(255,255,255,0.15)',
-                  border: 'none',
-                  color: '#ffffff',
-                  padding: '5px',
-                  borderRadius: '6px',
-                  cursor: 'pointer'
-                }}
-              >
-                <RefreshCw size={14} />
-              </button>
-              <button
-                onClick={() => setChatAbierto(false)}
-                style={{
-                  background: 'rgba(255,255,255,0.15)',
-                  border: 'none',
-                  color: '#ffffff',
-                  padding: '5px',
-                  borderRadius: '6px',
-                  cursor: 'pointer'
-                }}
-              >
-                <X size={16} />
-              </button>
-            </div>
-          </div>
-
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: '6px',
-              padding: '8px 10px',
-              backgroundColor: '#ffffff',
-              borderBottom: '1px solid #cbd5e1'
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setModoChatPC('GRUPAL')}
-              style={{
-                padding: '7px',
-                borderRadius: '8px',
-                border: modoChatPC === 'GRUPAL' ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
-                backgroundColor: modoChatPC === 'GRUPAL' ? '#e0f2fe' : '#f8fafc',
-                color: modoChatPC === 'GRUPAL' ? '#0369a1' : '#475569',
-                fontSize: '11px',
-                fontWeight: '900',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '5px'
-              }}
-            >
-              <Users size={13} /> Canales Grupales
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setModoChatPC('PRIVADO_DM')}
-              style={{
-                padding: '7px',
-                borderRadius: '8px',
-                border:
-                  modoChatPC === 'PRIVADO_DM' ? '1.5px solid #7c3aed' : '1px solid #cbd5e1',
-                backgroundColor: modoChatPC === 'PRIVADO_DM' ? '#f3e8ff' : '#f8fafc',
-                color: modoChatPC === 'PRIVADO_DM' ? '#6d28d9' : '#475569',
-                fontSize: '11px',
-                fontWeight: '900',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '5px'
-              }}
-            >
-              <Lock size={13} /> Privado (1 a 1)
-            </button>
-          </div>
-
-          <div
-            style={{
-              padding: '8px 10px',
-              backgroundColor: '#f1f5f9',
-              borderBottom: '1px solid #cbd5e1'
-            }}
-          >
-            {modoChatPC === 'GRUPAL' ? (
-              <select
-                value={canalChatActivo}
-                onChange={(e) => setCanalChatActivo(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '6px 8px',
-                  borderRadius: '6px',
-                  border: '1px solid #cbd5e1',
-                  fontSize: '12px',
-                  fontWeight: '800',
-                  backgroundColor: '#ffffff'
-                }}
-              >
-                {CANALES_CHAT.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.nombre}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select
-                value={destinatarioDM?.email || ''}
-                onChange={(e) => {
-                  const u = (usuariosRegistrados || []).find(
-                    (x) => x.email?.toLowerCase() === e.target.value.toLowerCase()
-                  );
-                  if (u) setDestinatarioDM(u);
-                }}
-                style={{
-                  width: '100%',
-                  padding: '6px 8px',
-                  borderRadius: '6px',
-                  border: '1.5px solid #7c3aed',
-                  fontSize: '12px',
-                  fontWeight: '800',
-                  backgroundColor: '#ffffff',
-                  color: '#4c1d95'
-                }}
-              >
-                {(usuariosRegistrados || []).map((u) => (
-                  <option key={u.id || u.email} value={u.email}>
-                    🔒 Mensaje directo con: {u.nombre} ({u.cargo || u.rol})
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <div
-            ref={chatScrollPCRef}
-            style={{
-              flex: 1,
-              padding: '12px',
-              overflowY: 'auto',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px',
-              backgroundColor: '#f8fafc'
-            }}
-          >
-            {mensajesVisiblesPC.map((m) => {
-              const esMio =
-                m.autor === miNombreActual ||
-                (m.autorEmail && m.autorEmail.toLowerCase() === miEmailActual);
-
-              return (
-                <div
-                  key={m.id}
-                  style={{
-                    alignSelf: esMio ? 'flex-end' : 'flex-start',
-                    maxWidth: '84%',
-                    backgroundColor: esMio
-                      ? modoChatPC === 'PRIVADO_DM'
-                        ? '#6d28d9'
-                        : '#0284c7'
-                      : '#ffffff',
-                    color: esMio ? '#ffffff' : '#0f172a',
-                    border: esMio ? 'none' : '1px solid #cbd5e1',
-                    borderRadius: '12px',
-                    padding: '8px 12px',
-                    fontSize: '12px'
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: '10px',
-                      fontWeight: '800',
-                      color: esMio ? '#e0f2fe' : '#0369a1',
-                      marginBottom: '2px'
-                    }}
-                  >
-                    {m.esPrivado ? '🔒 ' : ''}
-                    {m.autor} • {m.fechaHora}
-                  </div>
-                  <div style={{ lineHeight: '1.35', wordBreak: 'break-word' }}>{m.texto}</div>
-                </div>
-              );
-            })}
-          </div>
-
-          <form
-            onSubmit={enviarMensajeChatInterno}
-            style={{
-              padding: '10px',
-              backgroundColor: '#ffffff',
-              borderTop: '1px solid #cbd5e1',
-              display: 'flex',
-              gap: '6px'
-            }}
-          >
-            <input
-              type="text"
-              placeholder={
-                modoChatPC === 'PRIVADO_DM'
-                  ? `Mensaje privado para ${destinatarioDM?.nombre}...`
-                  : 'Escribe un mensaje al equipo...'
-              }
-              value={textoMensajeChat}
-              onChange={(e) => setTextoMensajeChat(e.target.value)}
-              style={{
-                flex: 1,
-                padding: '8px 10px',
-                borderRadius: '8px',
-                border: '1px solid #cbd5e1',
-                fontSize: '12px'
-              }}
-            />
-            <button
-              type="submit"
-              style={{
-                padding: '8px 12px',
-                backgroundColor: modoChatPC === 'PRIVADO_DM' ? '#6d28d9' : '#0284c7',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-            >
-              <Send size={15} />
-            </button>
-          </form>
-        </div>
-      )}
+      {/* CHAT CORPORATIVO UNIFICADO EN TIEMPO REAL CON FIRESTORE */}
+      <CorporateChat
+        usuarioActivo={usuarioActivo}
+        esCEO={esCEO}
+        sedeActivaId={sedeActivaId}
+        sedeActivaNombre={sedeObjetoActivo.nombre}
+        usuariosDirectorio={usuariosRegistrados}
+        modoEmbebido={false}
+        abierto={chatAbierto}
+        onCerrar={() => setChatAbierto(false)}
+        onMensajesChange={setConteoMensajesChat}
+      />
 
       {/* ========================================================================
-          MODAL EXCLUSIVO CEO: DIRECTORIO, SOLICITUDES Y BITÁCORA DE AUDITORÍA
+          MODAL EXCLUSIVO CEO: DIRECTORIO, SOLICITUDES, AUDITORÍA Y BACKUP JSON
          ======================================================================== */}
       {modalUsuariosAbierto && esCEO && (
         <div
@@ -2365,7 +2287,7 @@ export default function App() {
               backgroundColor: '#ffffff',
               borderRadius: '16px',
               width: '100%',
-              maxWidth: '1180px',
+              maxWidth: '1220px',
               maxHeight: '90vh',
               display: 'flex',
               flexDirection: 'column',
@@ -2380,34 +2302,58 @@ export default function App() {
                 padding: '20px 24px',
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'space-between'
+                justifyContent: 'space-between',
+                gap: '12px',
+                flexWrap: 'wrap'
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                 <ShieldCheck size={26} color="#38bdf8" />
                 <div>
                   <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '800' }}>
-                    Centro de Control Presidencial: Usuarios, Aprobaciones Exclusivas y Auditoría (CEO)
+                    Centro de Control Presidencial Zero-Trust (Exclusivo CEO)
                   </h2>
                   <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#93c5fd' }}>
-                    Autorización exclusiva de deivy.melendez@igcintegra.com • Registro histórico de quién borró información y qué borró
+                    Gestión RBAC en Firebase Auth, Firmas Autorizadas, Bitácora Inmutable y Respaldo Maestro
                   </p>
                 </div>
               </div>
 
-              <button
-                onClick={() => setModalUsuariosAbierto(false)}
-                style={{
-                  background: 'rgba(255,255,255,0.12)',
-                  border: 'none',
-                  color: '#ffffff',
-                  padding: '8px',
-                  borderRadius: '8px',
-                  cursor: 'pointer'
-                }}
-              >
-                <X size={20} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  onClick={exportarBackupJSON}
+                  style={{
+                    padding: '8px 14px',
+                    backgroundColor: '#0284c7',
+                    color: '#ffffff',
+                    border: '1px solid #38bdf8',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  <Download size={14} /> Backup JSON
+                </button>
+
+                <button
+                  onClick={() => setModalUsuariosAbierto(false)}
+                  style={{
+                    background: 'rgba(255,255,255,0.12)',
+                    border: 'none',
+                    color: '#ffffff',
+                    padding: '8px',
+                    borderRadius: '8px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <X size={20} />
+                </button>
+              </div>
             </div>
 
             <div
@@ -2425,7 +2371,7 @@ export default function App() {
                 style={estiloTabModal(tabUsuarios === 'DIRECTORIO')}
               >
                 <Users size={15} />
-                Directorio, Claves y Firmas ({(usuariosRegistrados || []).length})
+                Directorio RBAC y Firmas ({(usuariosRegistrados || []).length})
               </button>
 
               <button
@@ -2441,7 +2387,7 @@ export default function App() {
                 style={estiloTabModal(tabUsuarios === 'CREAR_DIRECTO')}
               >
                 <UserPlus size={15} />
-                + Crear Usuario Directo (CEO)
+                + Crear Usuario Firebase Auth (CEO)
               </button>
 
               <button
@@ -2452,7 +2398,7 @@ export default function App() {
                 style={estiloTabModal(tabUsuarios === 'AUDITORIA_BORRADOS')}
               >
                 <FileText size={15} color="#dc2626" />
-                Bitácora de Borrados ({(bitacoraBorrados || []).length})
+                Bitácora Inmutable ({(bitacoraBorrados || []).length})
               </button>
             </div>
 
@@ -2462,19 +2408,19 @@ export default function App() {
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
                     <thead>
                       <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left' }}>
-                        <th style={thStyle}>Especialista / Cédula</th>
-                        <th style={thStyle}>Nacimiento / Sexo</th>
-                        <th style={thStyle}>Dirección de Residencia</th>
-                        <th style={thStyle}>Contacto / Credencial</th>
+                        <th style={thStyle}>Usuario / Cédula</th>
+                        <th style={thStyle}>Correo y Contacto</th>
                         <th style={thStyle}>Cargo y Especialidad</th>
-                        <th style={thStyle}>Permiso y Archivo de Firma</th>
-                        <th style={thStyle}>Seguridad y Acciones</th>
+                        <th style={thStyle}>Rol RBAC</th>
+                        <th style={thStyle}>Permiso y Firma Digital</th>
+                        <th style={thStyle}>Seguridad Firebase</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(usuariosRegistrados || []).map((u, idx) => {
-                        const esCuentaMaestraCEO =
-                          u.email?.toLowerCase() === 'deivy.melendez@igcintegra.com';
+                        const esCuentaMaestraCEO = CEO_MASTER_EMAILS.includes(
+                          (u.email || '').toLowerCase()
+                        );
                         const tienePermiso = esCuentaMaestraCEO || Boolean(u.permisoFirma);
 
                         return (
@@ -2486,27 +2432,52 @@ export default function App() {
                               </div>
                             </td>
                             <td style={tdStyle}>
-                              <div>📅 {u.fechaNacimiento || 'N/A'}</div>
-                              <div style={{ fontSize: '11px', color: '#475569' }}>
-                                Sexo: {u.sexo || 'Masculino'}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
-                              <div style={{ maxWidth: '170px', fontSize: '11.5px', color: '#334155' }}>
-                                📍 {u.direccion || 'Caracas, Distrito Capital'}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
                               <div style={{ fontWeight: '700' }}>✉️ {u.email}</div>
                               <div style={{ fontSize: '11px', color: '#0284c7' }}>
                                 📞 {u.telefono || 'Sin teléfono'}
                               </div>
                             </td>
                             <td style={tdStyle}>
-                              <div style={{ fontWeight: '700' }}>{u.cargo}</div>
+                              <div style={{ fontWeight: '700' }}>{u.cargo || 'Personal IGC'}</div>
                               <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                {u.especialidad} ({u.rol})
+                                {u.especialidad || 'General'}
                               </div>
+                            </td>
+                            <td style={tdStyle}>
+                              {esCuentaMaestraCEO ? (
+                                <span
+                                  style={{
+                                    backgroundColor: '#dbeafe',
+                                    color: '#1e40af',
+                                    padding: '4px 10px',
+                                    borderRadius: '999px',
+                                    fontWeight: '800',
+                                    fontSize: '11px'
+                                  }}
+                                >
+                                  CEO (Maestro)
+                                </span>
+                              ) : (
+                                <select
+                                  value={u.rol || 'TECNICO_CAMPO'}
+                                  onChange={(e) =>
+                                    cambiarRolUsuarioDirectorio(u, e.target.value)
+                                  }
+                                  style={{
+                                    padding: '5px 8px',
+                                    borderRadius: '6px',
+                                    border: '1px solid #cbd5e1',
+                                    fontSize: '11.5px',
+                                    fontWeight: '700'
+                                  }}
+                                >
+                                  {ROLES_SISTEMA.map((r) => (
+                                    <option key={r} value={r}>
+                                      {r}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                             </td>
                             <td style={tdStyle}>
                               <div
@@ -2578,7 +2549,24 @@ export default function App() {
                               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                                 <button
                                   type="button"
-                                  onClick={() => abrirModalCambiarClave(u)}
+                                  onClick={() => abrirModalFichaUsuario(u)}
+                                  style={{
+                                    padding: '6px 10px',
+                                    backgroundColor: '#f1f5f9',
+                                    color: '#0f172a',
+                                    border: '1px solid #cbd5e1',
+                                    borderRadius: '6px',
+                                    cursor: 'pointer',
+                                    fontSize: '11px',
+                                    fontWeight: '800'
+                                  }}
+                                >
+                                  Editar Ficha
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => enviarCorreoRestablecerClaveCEO(u)}
                                   style={{
                                     padding: '6px 10px',
                                     backgroundColor: '#f59e0b',
@@ -2592,8 +2580,9 @@ export default function App() {
                                     alignItems: 'center',
                                     gap: '4px'
                                   }}
+                                  title="Enviar correo oficial de Firebase Auth para cambio seguro de clave"
                                 >
-                                  <Key size={13} /> Cambiar Clave
+                                  <Key size={13} /> Reset Clave
                                 </button>
 
                                 {!esCuentaMaestraCEO && (
@@ -2641,7 +2630,7 @@ export default function App() {
                       color: '#1e3a8a'
                     }}
                   >
-                    🔒 APROBACIÓN EXCLUSIVA DE PRESIDENCIA: Solo tu cuenta maestra (deivy.melendez@igcintegra.com) puede autorizar o rechazar el ingreso de nuevos usuarios al sistema.
+                    🔒 APROBACIÓN ZERO-TRUST: Los usuarios listados abajo no pueden leer ninguna colección de Firestore hasta que Presidencia apruebe su acceso y les asigne su rol RBAC.
                   </div>
 
                   {solicitudesPendientes.length === 0 ? (
@@ -2675,19 +2664,62 @@ export default function App() {
                         >
                           <div style={{ flex: 1, minWidth: '280px' }}>
                             <div style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a' }}>
-                              {sol.nombre} ({sol.cedula})
+                              {sol.nombre} {sol.cedula ? `(${sol.cedula})` : ''}
                             </div>
-                            <div style={{ fontSize: '12px', color: '#0284c7', fontWeight: '700', marginTop: '3px' }}>
-                              Correo: {sol.email} | Cargo solicitado: {sol.cargo || 'Especialista'}
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                color: '#0284c7',
+                                fontWeight: '700',
+                                marginTop: '3px'
+                              }}
+                            >
+                              Correo: {sol.email} | Cargo: {sol.cargo || 'Técnico de Campo'}
                             </div>
                             <div style={{ fontSize: '12px', color: '#334155', marginTop: '4px' }}>
-                              Nacimiento: {sol.fechaNacimiento} | Sexo: {sol.sexo} | Tel:{' '}
-                              {sol.telefono} | Dirección: {sol.direccion}
+                              Tel: {sol.telefono || 'N/A'} | Especialidad:{' '}
+                              {sol.especialidad || 'General'} | Dirección:{' '}
+                              {sol.direccion || 'N/A'}
                             </div>
                           </div>
-                          <div style={{ display: 'flex', gap: '10px' }}>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              gap: '10px',
+                              alignItems: 'center',
+                              flexWrap: 'wrap'
+                            }}
+                          >
+                            <select
+                              value={
+                                rolesSeleccionadosAprobacion[sol.id] ||
+                                sol.rol ||
+                                'TECNICO_CAMPO'
+                              }
+                              onChange={(e) =>
+                                setRolesSeleccionadosAprobacion((prev) => ({
+                                  ...prev,
+                                  [sol.id]: e.target.value
+                                }))
+                              }
+                              style={{
+                                padding: '9px 10px',
+                                borderRadius: '8px',
+                                border: '1px solid #94a3b8',
+                                fontSize: '12px',
+                                fontWeight: '700'
+                              }}
+                            >
+                              {ROLES_SISTEMA.map((r) => (
+                                <option key={r} value={r}>
+                                  Rol: {r}
+                                </option>
+                              ))}
+                            </select>
+
                             <button
-                              onClick={() => aprobarSolicitudUsuario(sol, 'ESPECIALISTA')}
+                              onClick={() => aprobarSolicitudUsuario(sol)}
                               style={{
                                 padding: '10px 16px',
                                 backgroundColor: '#059669',
@@ -2702,7 +2734,7 @@ export default function App() {
                                 gap: '6px'
                               }}
                             >
-                              <CheckCircle2 size={15} /> Aprobar Acceso (CEO)
+                              <CheckCircle2 size={15} /> Aprobar Acceso
                             </button>
                             <button
                               onClick={() => rechazarSolicitudUsuario(sol)}
@@ -2732,6 +2764,21 @@ export default function App() {
 
               {tabUsuarios === 'CREAR_DIRECTO' && (
                 <form onSubmit={crearUsuarioDirectoCEO}>
+                  <div
+                    style={{
+                      backgroundColor: '#f0f9ff',
+                      border: '1px solid #bae6fd',
+                      borderRadius: '10px',
+                      padding: '10px 14px',
+                      marginBottom: '16px',
+                      fontSize: '12px',
+                      color: '#0369a1',
+                      fontWeight: '700'
+                    }}
+                  >
+                    Crea directamente la cuenta en Firebase Authentication y su perfil aprobado en igc_usuarios sin almacenar contraseñas en Firestore ni cerrar tu sesión actual.
+                  </div>
+
                   <div
                     style={{
                       display: 'grid',
@@ -2848,7 +2895,7 @@ export default function App() {
                       </select>
                     </div>
                     <div>
-                      <label style={labelModalStyle}>Rol en Sistema *</label>
+                      <label style={labelModalStyle}>Rol RBAC en Sistema *</label>
                       <select
                         value={nuevoUsuarioCEO.rol}
                         onChange={(e) =>
@@ -2876,13 +2923,17 @@ export default function App() {
                       />
                     </div>
                     <div>
-                      <label style={labelModalStyle}>Contraseña Asignada *</label>
+                      <label style={labelModalStyle}>Contraseña Inicial Firebase (mín. 6) *</label>
                       <input
-                        type="text"
+                        type="password"
                         required
-                        value={nuevoUsuarioCEO.password}
+                        minLength={6}
+                        value={nuevoUsuarioCEO.passwordTemporal}
                         onChange={(e) =>
-                          setNuevoUsuarioCEO({ ...nuevoUsuarioCEO, password: e.target.value })
+                          setNuevoUsuarioCEO({
+                            ...nuevoUsuarioCEO,
+                            passwordTemporal: e.target.value
+                          })
                         }
                         style={inputModalStyle}
                       />
@@ -2914,6 +2965,7 @@ export default function App() {
                   </div>
                   <button
                     type="submit"
+                    disabled={creandoUsuarioDirecto}
                     style={{
                       padding: '12px 24px',
                       backgroundColor: '#0284c7',
@@ -2922,15 +2974,17 @@ export default function App() {
                       borderRadius: '10px',
                       fontWeight: '800',
                       fontSize: '13px',
-                      cursor: 'pointer'
+                      cursor: creandoUsuarioDirecto ? 'not-allowed' : 'pointer'
                     }}
                   >
-                    Crear y Habilitar Usuario Inmediatamente
+                    {creandoUsuarioDirecto
+                      ? 'Creando en Firebase Authentication...'
+                      : 'Crear y Habilitar Usuario Inmediatamente'}
                   </button>
                 </form>
               )}
 
-              {/* PESTAÑA 4: BITÁCORA DE AUDITORÍA DE BORRADOS (QUIÉN BORRÓ QUÉ Y CUÁNDO) */}
+              {/* PESTAÑA 4: BITÁCORA INMUTABLE DE AUDITORÍA (SOLO LECTURA CEO) */}
               {tabUsuarios === 'AUDITORIA_BORRADOS' && (
                 <div>
                   <div
@@ -2949,10 +3003,10 @@ export default function App() {
                   >
                     <div>
                       <div style={{ fontWeight: '900', fontSize: '13.5px', color: '#991b1b' }}>
-                        📋 BITÁCORA FORENSE DE ELIMINACIONES DEL SISTEMA
+                        📋 BITÁCORA FORENSE INMUTABLE (igc_audit_logs)
                       </div>
                       <div style={{ fontSize: '11.5px', color: '#7f1d1d' }}>
-                        Cada vez que cualquier usuario elimina una Sede, Área, Equipo, Orden de Trabajo, Gasto, Propuesta, Proveedor o Plan Preventivo, queda registrado aquí.
+                        Protegida por firestore.rules: ningún usuario puede editar ni borrar registros de auditoría una vez creados.
                       </div>
                     </div>
 
@@ -2995,9 +3049,9 @@ export default function App() {
                         <thead>
                           <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left' }}>
                             <th style={thStyle}>Fecha y Hora</th>
-                            <th style={thStyle}>Quién Ejecutó el Borrado</th>
+                            <th style={thStyle}>Quién Ejecutó la Acción</th>
                             <th style={thStyle}>Módulo / Tipo</th>
-                            <th style={thStyle}>Código / Elemento Eliminado</th>
+                            <th style={thStyle}>Código / Elemento</th>
                             <th style={thStyle}>Detalle de Auditoría</th>
                           </tr>
                         </thead>
@@ -3038,7 +3092,13 @@ export default function App() {
                                 </div>
                               </td>
                               <td style={tdStyle}>
-                                <div style={{ fontFamily: 'monospace', fontWeight: '900', color: '#dc2626' }}>
+                                <div
+                                  style={{
+                                    fontFamily: 'monospace',
+                                    fontWeight: '900',
+                                    color: '#dc2626'
+                                  }}
+                                >
                                   {log.codigo}
                                 </div>
                                 <div style={{ fontWeight: '800', color: '#0f172a' }}>
@@ -3063,10 +3123,8 @@ export default function App() {
         </div>
       )}
 
-      {/* ========================================================================
-          MODAL PARA CAMBIAR CONTRASEÑA Y ACTUALIZAR TELÉFONO / CÉDULA
-         ======================================================================== */}
-      {modalClaveUsuario.abierto && modalClaveUsuario.usuario && (
+      {/* MODAL PARA EDITAR FICHA CORPORATIVA DE USUARIO */}
+      {modalFichaUsuario.abierto && modalFichaUsuario.usuario && (
         <div
           className="no-print"
           style={{
@@ -3085,7 +3143,7 @@ export default function App() {
               backgroundColor: '#ffffff',
               borderRadius: '16px',
               width: '100%',
-              maxWidth: '480px',
+              maxWidth: '460px',
               overflow: 'hidden',
               boxShadow: '0 25px 50px rgba(0,0,0,0.5)'
             }}
@@ -3102,15 +3160,15 @@ export default function App() {
             >
               <div>
                 <span style={{ fontSize: '10.5px', color: '#38bdf8', fontWeight: '800' }}>
-                  SEGURIDAD CORPORATIVA • IGC INTEGRA
+                  FICHA CORPORATIVA • IGC INTEGRA
                 </span>
                 <h3 style={{ margin: '2px 0 0 0', fontSize: '16px', fontWeight: '800' }}>
-                  Cambiar Contraseña — {modalClaveUsuario.usuario.nombre}
+                  {modalFichaUsuario.usuario.nombre}
                 </h3>
               </div>
               <button
                 onClick={() =>
-                  setModalClaveUsuario({ ...modalClaveUsuario, abierto: false, usuario: null })
+                  setModalFichaUsuario({ ...modalFichaUsuario, abierto: false, usuario: null })
                 }
                 style={{
                   background: 'rgba(255,255,255,0.15)',
@@ -3125,40 +3183,18 @@ export default function App() {
               </button>
             </div>
 
-            <form onSubmit={guardarNuevaContrasenaUsuario} style={{ padding: '20px' }}>
+            <form onSubmit={guardarFichaUsuarioCEO} style={{ padding: '20px' }}>
               <div style={{ marginBottom: '12px', fontSize: '12px', color: '#334155' }}>
-                Correo de acceso: <strong>{modalClaveUsuario.usuario.email}</strong>
+                Correo autenticado: <strong>{modalFichaUsuario.usuario.email}</strong>
               </div>
 
               <div style={{ marginBottom: '12px' }}>
-                <label style={labelModalStyle}>Nueva Contraseña de Acceso *</label>
+                <label style={labelModalStyle}>Cargo en la Empresa</label>
                 <input
                   type="text"
-                  required
-                  placeholder="Escribe tu nueva contraseña..."
-                  value={modalClaveUsuario.nuevaPassword}
+                  value={modalFichaUsuario.nuevoCargo}
                   onChange={(e) =>
-                    setModalClaveUsuario({
-                      ...modalClaveUsuario,
-                      nuevaPassword: e.target.value
-                    })
-                  }
-                  style={{ ...inputModalStyle, fontWeight: '900', color: '#0369a1' }}
-                />
-              </div>
-
-              <div style={{ marginBottom: '12px' }}>
-                <label style={labelModalStyle}>Confirmar Nueva Contraseña *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Repite la nueva contraseña..."
-                  value={modalClaveUsuario.confirmarPassword}
-                  onChange={(e) =>
-                    setModalClaveUsuario({
-                      ...modalClaveUsuario,
-                      confirmarPassword: e.target.value
-                    })
+                    setModalFichaUsuario({ ...modalFichaUsuario, nuevoCargo: e.target.value })
                   }
                   style={inputModalStyle}
                 />
@@ -3176,10 +3212,10 @@ export default function App() {
                   <label style={labelModalStyle}>Cédula de Identidad</label>
                   <input
                     type="text"
-                    value={modalClaveUsuario.nuevaCedula}
+                    value={modalFichaUsuario.nuevaCedula}
                     onChange={(e) =>
-                      setModalClaveUsuario({
-                        ...modalClaveUsuario,
+                      setModalFichaUsuario({
+                        ...modalFichaUsuario,
                         nuevaCedula: e.target.value
                       })
                     }
@@ -3190,10 +3226,10 @@ export default function App() {
                   <label style={labelModalStyle}>Teléfono / WhatsApp</label>
                   <input
                     type="text"
-                    value={modalClaveUsuario.nuevoTelefono}
+                    value={modalFichaUsuario.nuevoTelefono}
                     onChange={(e) =>
-                      setModalClaveUsuario({
-                        ...modalClaveUsuario,
+                      setModalFichaUsuario({
+                        ...modalFichaUsuario,
                         nuevoTelefono: e.target.value
                       })
                     }
@@ -3206,7 +3242,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() =>
-                    setModalClaveUsuario({ ...modalClaveUsuario, abierto: false, usuario: null })
+                    setModalFichaUsuario({ ...modalFichaUsuario, abierto: false, usuario: null })
                   }
                   style={{
                     padding: '9px 16px',
@@ -3231,7 +3267,7 @@ export default function App() {
                     cursor: 'pointer'
                   }}
                 >
-                  Guardar Nueva Contraseña
+                  Guardar Cambios
                 </button>
               </div>
             </form>

@@ -1230,27 +1230,7 @@ export default function EquipmentCatalog({
             <FileText size={15} /> PDF Ficha 360° Individual
           </button>
 
-          {esCEO && equipos.length > 0 && (
-            <button
-              onClick={vaciarParqueTecnologicoACero}
-              style={{
-                padding: '10px 12px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="Eliminar todos los equipos para dejar el catálogo en 0"
-            >
-              <Trash2 size={14} /> Vaciar a 0
-            </button>
-          )}
+          
         </div>
       </div>
 

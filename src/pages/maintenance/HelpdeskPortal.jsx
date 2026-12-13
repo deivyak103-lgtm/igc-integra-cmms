@@ -1057,27 +1057,7 @@ export default function HelpdeskPortal({
             <FileSpreadsheet size={15} /> Excel
           </button>
 
-          {esCEO && tickets.length > 0 && (
-            <button
-              onClick={vaciarTodosLosTicketsACero}
-              style={{
-                padding: '10px 12px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="Vaciar todas las llamadas de emergencia a 0"
-            >
-              <Trash2 size={14} /> Vaciar a 0
-            </button>
-          )}
+          
         </div>
       </div>
 

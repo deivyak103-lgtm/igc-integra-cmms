@@ -1,0 +1,655 @@
+rules_version = '2';
+
+// ============================================================================
+// IGC INTEGRA, C.A. (RIF: J-507899632) — SISTEMA CORPORATIVO CMMS-ERP
+// REGLAS DE SEGURIDAD ZERO-TRUST PARA CLOUD FIRESTORE (FASE 1)
+// Proyecto Firebase: igc-integra-cmms (Firestore Standard Edition)
+// ============================================================================
+//
+// ============================================================================
+// Modelo de Datos Asumido (Assumed Data Model)
+// ============================================================================
+//
+// 1. Colección: igc_usuarios/{userId}
+//    ID de Documento: Firebase Auth UID (request.auth.uid) o ID administrativo creado por CEO
+//    Campos principales:
+//      - uid: string (opcional/inmutable tras creación) - UID de Firebase Auth
+//      - email: string (requerido en perfil, inmutable para no-CEO, <= 180 chars)
+//      - nombre: string (opcional/perfil, <= 180 chars)
+//      - rol: string (inmutable para no-CEO) - Roles válidos del sistema:
+//          ['CEO', 'DIRECTOR_OPERACIONES', 'COORDINADOR_SEDE',
+//           'ADMINISTRACION_FINANZAS', 'CONTADORA_SENIAT',
+//           'ESPECIALISTA', 'TECNICO_CAMPO', 'AUDITOR_CLIENTE']
+//      - aprobado: bool (inmutable para no-CEO; false obligatorio en auto-registro)
+//      - estado: string (inmutable para no-CEO; 'PENDIENTE' en auto-registro, 'ACTIVO' | 'SUSPENDIDO' | 'INACTIVO')
+//      - permisoFirma: bool (opcional, inmutable para no-CEO; false en auto-registro)
+//      - firmaImagenBase64: string (opcional, <= 650000 chars)
+//      - PROHIBIDO: 'password' jamás permitido en texto plano en ningún documento.
+//
+// 2. Colección Legacy Solicitudes: igc_solicitudes_usuarios/{reqId}
+//    Acceso exclusivo de lectura y escritura para Presidencia (isCEO()).
+//
+// 3. Colecciones Financieras, Tributarias SENIAT y Comerciales Internas (Solo isFinanceRole()):
+//    - Fase 3: tesoreria_cuentas/{docId}, tesoreria_movimientos/{docId},
+//              presupuestos_maestro/{docId}, facturas_seniat/{docId}, gastos/{docId}
+//    - Legacy/Actuales: budgets/{docId}, presupuestos/{docId}, transactions/{docId},
+//                       corporateDocuments/{docId}, masterCatalog/{docId},
+//                       salesCatalog/{docId}, salesQuotes/{docId}
+//    - Configuración sensible: igc_config/tesoreria_general
+//
+// 4. Configuración Corporativa General: igc_config/{configId} (configId != 'tesoreria_general')
+//    - Lectura: Personal interno aprobado (isApproved())
+//    - Escritura: Exclusiva Presidencia (isCEO())
+//
+// 5. Vitrina Comercial Pública (Sanitizada sin costos ni márgenes):
+//    - catalogo_publico/{prodId}: Lectura pública; escritura solo isCommercialAuthorized()
+//      con bloqueo estricto de campos de costos, fletes, márgenes, utilidad y proveedores.
+//    - igc_public_config/{configId}: Lectura pública; escritura solo isCommercialAuthorized().
+//
+// 6. Buzón Público de Tickets QR: tickets_qr_entrantes/{ticketId}
+//    - Creación pública acotada con validación estricta de tipos, longitudes y estadoTicket == 'ABIERTO'.
+//    - Lectura, actualización y borrado exclusivos para personal interno aprobado (isApproved()).
+//
+// 7. Bitácora Inmutable de Auditoría: igc_audit_logs/{logId}
+//    - Creación: Personal aprobado (isApproved()) con validación de esquema (<= 20 campos, modulo requerido).
+//    - Lectura: Exclusiva Presidencia (isCEO()).
+//    - Actualización y Borrado: Denegados permanentemente (if false).
+//
+// 8. Colecciones Operativas CMMS (Personal Interno Aprobado — isApproved()):
+//    - zones, zonas, equipment, equipos, workOrders, ordenes_trabajo, preventivePlans,
+//      suppliers, inventory, kardexItems, repuestos, personnel, personal,
+//      helpdeskTickets, ticketsSla, engineeringCalculations,
+//      igc_chat_messages, igc_chat_mensajes, igc_catalogos.
+//
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ========================================================================
+    // 1. FUNCIONES AUXILIARES DE AUTENTICACIÓN, RBAC Y VALIDACIÓN (HELPERS)
+    // ========================================================================
+
+    // Verifica que exista una sesión autenticada en Firebase Authentication
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verifica si el usuario autenticado es el propietario del recurso por UID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Salvaguarda de arranque (Bootstrap) para correos maestros de Presidencia (CEO)
+    function isCEOEmail() {
+      return isAuthenticated() &&
+        ('email' in request.auth.token) &&
+        (request.auth.token.email in [
+          'deivy.melendez@igcintegra.com',
+          'admin@igcintegra.com'
+        ]);
+    }
+
+    // Ruta canónica al perfil del usuario autenticado en igc_usuarios
+    function userProfilePath() {
+      return /databases/$(database)/documents/igc_usuarios/$(request.auth.uid);
+    }
+
+    // Verifica si existe la ficha del usuario autenticado en igc_usuarios/{uid}
+    function hasUserProfile() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/igc_usuarios/$(request.auth.uid));
+    }
+
+    // Obtiene los datos del documento de perfil del usuario autenticado
+    function currentUserData() {
+      return get(/databases/$(database)/documents/igc_usuarios/$(request.auth.uid)).data;
+    }
+
+    // Valida que el usuario esté autenticado, aprobado y no suspendido (incluye bootstrap CEO)
+    function isApproved() {
+      return request.auth != null && (
+        isCEOEmail() || (
+          hasUserProfile() &&
+          ('aprobado' in currentUserData()) &&
+          currentUserData().aprobado == true &&
+          (
+            !('estado' in currentUserData()) || (
+              currentUserData().estado != 'SUSPENDIDO' &&
+              currentUserData().estado != 'INACTIVO'
+            )
+          )
+        )
+      );
+    }
+
+    // Valida autoridad máxima de Presidencia / CEO
+    function isCEO() {
+      return isCEOEmail() || (
+        isApproved() &&
+        hasUserProfile() &&
+        ('rol' in currentUserData()) &&
+        currentUserData().rol == 'CEO'
+      );
+    }
+
+    // Autorización estricta para Tesorería, Finanzas, Costos y Tributos SENIAT
+    function isFinanceRole() {
+      return isCEO() || (
+        isApproved() &&
+        hasUserProfile() &&
+        ('rol' in currentUserData()) &&
+        (currentUserData().rol in [
+          'CEO',
+          'DIRECTOR_OPERACIONES',
+          'COORDINADOR_SEDE',
+          'ADMINISTRACION_FINANZAS',
+          'CONTADORA_SENIAT'
+        ])
+      );
+    }
+
+    // Autorización comercial y directiva para gestión de Catálogo Público y Config Pública
+    function isCommercialAuthorized() {
+      return isCEO() || (
+        isApproved() &&
+        hasUserProfile() &&
+        ('rol' in currentUserData()) &&
+        (currentUserData().rol in [
+          'CEO',
+          'DIRECTOR_OPERACIONES',
+          'COORDINADOR_SEDE',
+          'ADMINISTRACION_FINANZAS'
+        ])
+      );
+    }
+
+    // Autoridad directiva para borrado de registros maestros (impide borrados por tecnicos)
+    function isManagementRole() {
+      return isCEO() || (
+        isApproved() &&
+        hasUserProfile() &&
+        ('rol' in currentUserData()) &&
+        (currentUserData().rol in [
+          'CEO',
+          'DIRECTOR_OPERACIONES',
+          'COORDINADOR_SEDE'
+        ])
+      );
+    }
+
+    // ========================================================================
+    // 2. FUNCIONES DE VALIDACIÓN DE INTEGRIDAD, TIPOS Y LÍMITES ANTI-DoS
+    // ========================================================================
+
+    // Valida cadena opcional con longitud mínima y máxima
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) || (
+        request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen
+      );
+    }
+
+    // Verifica que ninguno de los campos inmutables haya sido modificado, agregado o eliminado
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Protege la integridad del campo uid en creación
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Protege la inmutabilidad del campo uid en actualizaciones de perfil propio
+    function uidNotModified() {
+      return (
+        !('uid' in resource.data) &&
+        (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid)
+      ) || (
+        ('uid' in resource.data) &&
+        ('uid' in request.resource.data) &&
+        request.resource.data.uid == resource.data.uid
+      );
+    }
+
+    // Limita la cantidad de claves de nivel superior para prevenir polución masiva de esquemas
+    function isValidBoundedPayload(maxKeys) {
+      return request.resource.data.keys().size() >= 1 &&
+        request.resource.data.keys().size() <= maxKeys;
+    }
+
+    // Validador de dominio para documentos en igc_usuarios (aplicado en create y update)
+    function isValidUserProfile() {
+      return isValidBoundedPayload(45) &&
+        !('password' in request.resource.data) &&
+        isValidOptionalString('nombre', 0, 180) &&
+        isValidOptionalString('email', 3, 180) &&
+        isValidOptionalString('cedula', 0, 40) &&
+        isValidOptionalString('telefono', 0, 60) &&
+        isValidOptionalString('direccion', 0, 350) &&
+        isValidOptionalString('cargo', 0, 150) &&
+        isValidOptionalString('especialidad', 0, 180) &&
+        isValidOptionalString('rol', 2, 60) &&
+        isValidOptionalString('estado', 2, 40) &&
+        isValidOptionalString('sedeAsignada', 0, 120) &&
+        isValidOptionalString('firmaImagenBase64', 0, 650000) &&
+        (!('aprobado' in request.resource.data) || request.resource.data.aprobado is bool) &&
+        (!('permisoFirma' in request.resource.data) || request.resource.data.permisoFirma is bool);
+    }
+
+    // Validador estricto de auto-registro sin escalamiento de privilegios
+    function isValidSelfRegistration(userId) {
+      return isOwner(userId) &&
+        isValidUserProfile() &&
+        uidUnchanged() &&
+        ('aprobado' in request.resource.data) &&
+        request.resource.data.aprobado == false &&
+        ('estado' in request.resource.data) &&
+        request.resource.data.estado == 'PENDIENTE' &&
+        ('rol' in request.resource.data) &&
+        request.resource.data.rol == 'TECNICO_CAMPO' &&
+        !('password' in request.resource.data) &&
+        (!('permisoFirma' in request.resource.data) || request.resource.data.permisoFirma == false) &&
+        (
+          !('email' in request.resource.data) ||
+          !('email' in request.auth.token) ||
+          request.resource.data.email.lower() == request.auth.token.email.lower()
+        ) &&
+        (
+          !('email' in request.resource.data) ||
+          !(request.resource.data.email.lower() in [
+            'deivy.melendez@igcintegra.com',
+            'admin@igcintegra.com'
+          ])
+        );
+    }
+
+    // Defensa en profundidad para catalogo_publico: bloquea costos, fletes, márgenes y proveedores
+    function isValidPublicCatalogProduct() {
+      return isValidBoundedPayload(40) &&
+        !request.resource.data.keys().hasAny([
+          'costoCompra',
+          'costoCompraUSD',
+          'flete',
+          'costoFleteUSD',
+          'costoBase',
+          'costoBaseUnitarioUSD',
+          'margen',
+          'porcentajeMargen',
+          'utilidad',
+          'ganancia',
+          'proveedor'
+        ]) &&
+        isValidOptionalString('codigo', 0, 120) &&
+        isValidOptionalString('nombre', 0, 400) &&
+        isValidOptionalString('marcaModelo', 0, 250) &&
+        isValidOptionalString('categoria', 0, 250) &&
+        isValidOptionalString('incluyeEspecificaciones', 0, 4000) &&
+        isValidOptionalString('unidad', 0, 40) &&
+        isValidOptionalString('garantia', 0, 250) &&
+        isValidOptionalString('tiempoEntrega', 0, 250) &&
+        isValidOptionalString('fotoUrl', 0, 750000);
+    }
+
+    // Validador para configuración de vitrina pública (igc_public_config)
+    function isValidPublicConfig() {
+      return isValidBoundedPayload(30) &&
+        (!('mostrarPrecios' in request.resource.data) || request.resource.data.mostrarPrecios is bool) &&
+        isValidOptionalString('telefonoWhatsApp', 0, 60);
+    }
+
+    // Validador común de longitudes para campos de tickets QR (usado en create y update)
+    function hasValidQrTicketFieldBounds() {
+      return request.resource.data.keys().size() >= 2 &&
+        request.resource.data.keys().size() <= 35 &&
+        ('solicitanteNombre' in request.resource.data) &&
+        request.resource.data.solicitanteNombre is string &&
+        request.resource.data.solicitanteNombre.size() >= 2 &&
+        request.resource.data.solicitanteNombre.size() <= 150 &&
+        ('tituloFalla' in request.resource.data) &&
+        request.resource.data.tituloFalla is string &&
+        request.resource.data.tituloFalla.size() >= 2 &&
+        request.resource.data.tituloFalla.size() <= 300 &&
+        isValidOptionalString('descripcionReporte', 0, 3000) &&
+        isValidOptionalString('solicitanteCargo', 0, 150) &&
+        isValidOptionalString('solicitanteTelefono', 0, 60) &&
+        isValidOptionalString('ubicacionFisica', 0, 250) &&
+        isValidOptionalString('clienteNombre', 0, 200) &&
+        isValidOptionalString('equipoNombre', 0, 250) &&
+        isValidOptionalString('codigoTicket', 0, 60) &&
+        isValidOptionalString('fotoEvidenciaUrl', 0, 650000);
+    }
+
+    // Validador para recepción pública de tickets QR entrantes (solo estado 'ABIERTO')
+    function isValidIncomingQrTicket() {
+      return hasValidQrTicketFieldBounds() &&
+        (!('estadoTicket' in request.resource.data) || request.resource.data.estadoTicket == 'ABIERTO');
+    }
+
+    // Validador para actualización interna de tickets QR entrantes por personal aprobado
+    function isValidQrTicketUpdate() {
+      return hasValidQrTicketFieldBounds() &&
+        isValidOptionalString('estadoTicket', 2, 60);
+    }
+
+    // Validador de registros para la bitácora inmutable de auditoría
+    function isValidAuditLog() {
+      return request.resource.data.keys().size() >= 1 &&
+        request.resource.data.keys().size() <= 20 &&
+        ('modulo' in request.resource.data) &&
+        request.resource.data.modulo is string &&
+        request.resource.data.modulo.size() > 0 &&
+        request.resource.data.modulo.size() <= 150 &&
+        isValidOptionalString('tipoRegistro', 0, 150) &&
+        isValidOptionalString('codigo', 0, 150) &&
+        isValidOptionalString('nombre', 0, 500) &&
+        isValidOptionalString('detalle', 0, 5000) &&
+        isValidOptionalString('usuarioNombre', 0, 200) &&
+        isValidOptionalString('usuarioEmail', 0, 200) &&
+        isValidOptionalString('usuarioRol', 0, 100);
+    }
+
+    // ========================================================================
+    // 3. PERFILES DE USUARIO Y CONTROL DE ACCESO RBAC (igc_usuarios)
+    // ========================================================================
+
+    match /igc_usuarios/{userId} {
+      // Un usuario autenticado aún no aprobado puede leer ÚNICAMENTE su propio documento
+      // para consultar su estado; el listado completo requiere estar aprobado.
+      allow get: if (isAuthenticated() && request.auth.uid == userId) || isApproved();
+      allow list: if isApproved();
+
+      // Creación: CEO (bootstrap o alta directa, sin password) o auto-registro bloqueado a TECNICO_CAMPO PENDIENTE
+      allow create: if (isCEO() && isValidUserProfile()) ||
+        isValidSelfRegistration(userId);
+
+      // Actualización: CEO (sin password) o el propio usuario aprobado editando solo campos no privilegiados
+      allow update: if (isCEO() && isValidUserProfile()) || (
+        isApproved() &&
+        request.auth.uid == userId &&
+        isValidUserProfile() &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['rol', 'aprobado', 'estado', 'permisoFirma', 'email'])
+      );
+
+      // Eliminación exclusiva de Presidencia (CEO)
+      allow delete: if isCEO();
+    }
+
+    // Colección legacy de solicitudes de acceso: control exclusivo del CEO
+    match /igc_solicitudes_usuarios/{reqId} {
+      allow read: if isCEO();
+      allow create, update: if isCEO() && isValidBoundedPayload(45) && !('password' in request.resource.data);
+      allow delete: if isCEO();
+    }
+
+    // ========================================================================
+    // 4. COLECCIONES FINANCIERAS, TRIBUTARIAS SENIAT Y COMERCIALES INTERNAS
+    //    (ACCESO ESTRICTAMENTE RESTRINGIDO A isFinanceRole())
+    // ========================================================================
+
+    // --- Nuevas Colecciones Financieras (Arquitectura Fase 3) ---
+    match /tesoreria_cuentas/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /tesoreria_movimientos/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /presupuestos_maestro/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(200);
+      allow delete: if isFinanceRole();
+    }
+
+    match /facturas_seniat/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(200);
+      allow delete: if isFinanceRole();
+    }
+
+    match /gastos/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    // --- Colecciones Financieras y Comerciales Internas Actuales / Legacy ---
+    match /budgets/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(200);
+      allow delete: if isFinanceRole();
+    }
+
+    match /presupuestos/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(200);
+      allow delete: if isFinanceRole();
+    }
+
+    match /transactions/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /corporateDocuments/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /masterCatalog/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /salesCatalog/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /salesQuotes/{docId} {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(200);
+      allow delete: if isFinanceRole();
+    }
+
+    // --- Configuración Sensible de Tesorería vs Configuración General ---
+    match /igc_config/tesoreria_general {
+      allow read: if isFinanceRole();
+      allow create, update: if isFinanceRole() && isValidBoundedPayload(150);
+      allow delete: if isFinanceRole();
+    }
+
+    match /igc_config/{configId} {
+      allow read: if configId != 'tesoreria_general' && isApproved();
+      allow create, update: if configId != 'tesoreria_general' && isCEO() && isValidBoundedPayload(150);
+      allow delete: if configId != 'tesoreria_general' && isCEO();
+    }
+
+    // ========================================================================
+    // 5. CATÁLOGO PÚBLICO SANITIZADO Y CONFIGURACIÓN DE VITRINA PÚBLICA
+    // ========================================================================
+
+    match /catalogo_publico/{prodId} {
+      allow read: if true;
+      allow create, update: if isCommercialAuthorized() && isValidPublicCatalogProduct();
+      allow delete: if isCommercialAuthorized();
+    }
+
+    match /igc_public_config/{configId} {
+      allow read: if true;
+      allow create, update: if isCommercialAuthorized() && isValidPublicConfig();
+      allow delete: if isCommercialAuthorized();
+    }
+
+    // ========================================================================
+    // 6. BUZÓN DE TICKETS QR ENTRANTES (RECEPCIÓN PÚBLICA ACOTADA)
+    // ========================================================================
+
+    match /solicitudes_catalogo_publico/{reqId} {
+      allow create: if isValidBoundedPayload(40) &&
+        !request.resource.data.keys().hasAny([
+          'costoCompraUSD',
+          'costoFleteUSD',
+          'costoBaseUnitarioUSD',
+          'margen',
+          'utilidad'
+        ]);
+      allow read, update, delete: if isFinanceRole();
+    }
+
+    match /tickets_qr_entrantes/{ticketId} {
+      allow create: if isValidIncomingQrTicket();
+      allow read: if isApproved();
+      allow update: if isApproved() && isValidQrTicketUpdate();
+      allow delete: if isApproved();
+    }
+
+    // ========================================================================
+    // 7. BITÁCORA INMUTABLE DE AUDITORÍA CORPORATIVA (igc_audit_logs)
+    // ========================================================================
+
+    match /igc_audit_logs/{logId} {
+      allow create: if isApproved() && isValidAuditLog();
+      allow read: if isCEO();
+      allow update, delete: if false;
+    }
+
+    // ========================================================================
+    // 8. COLECCIONES OPERATIVAS CMMS (SOLO PERSONAL INTERNO APROBADO)
+    // ========================================================================
+
+    match /zones/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isManagementRole();
+    }
+
+    match /zonas/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isManagementRole();
+    }
+
+    match /equipment/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isManagementRole();
+    }
+
+    match /equipos/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isManagementRole();
+    }
+
+    match /workOrders/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isApproved();
+    }
+
+    match /ordenes_trabajo/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isApproved();
+    }
+
+    match /preventivePlans/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isApproved();
+    }
+
+    match /suppliers/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /inventory/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /kardexItems/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /repuestos/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /personnel/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /personal/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isManagementRole();
+    }
+
+    match /helpdeskTickets/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isApproved();
+    }
+
+    match /ticketsSla/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(150);
+      allow delete: if isApproved();
+    }
+
+    match /engineeringCalculations/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isApproved();
+    }
+
+    match /igc_chat_messages/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(100);
+      allow delete: if isApproved();
+    }
+
+    match /igc_chat_mensajes/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(100);
+      allow delete: if isApproved();
+    }
+
+    match /igc_catalogos/{docId} {
+      allow read: if isApproved();
+      allow create, update: if isApproved() && isValidBoundedPayload(200);
+      allow delete: if isManagementRole();
+    }
+
+    // ========================================================================
+    // 9. REGLA POR DEFECTO ZERO-TRUST (DENY-ALL CATCH-ALL)
+    // ========================================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -2462,27 +2462,7 @@ export default function BudgetsPortal({
                 <Plus size={16} /> + Nueva Propuesta
               </button>
 
-              {esCEO && presupuestos.length > 0 && (
-                <button
-                  onClick={vaciarTodasLasPropuestasACero}
-                  style={{
-                    padding: '10px 12px',
-                    backgroundColor: '#dc2626',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '10px',
-                    fontSize: '12px',
-                    fontWeight: '800',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '5px'
-                  }}
-                  title="Eliminar todas las propuestas para dejar el módulo en 0"
-                >
-                  <Trash2 size={14} /> Vaciar a 0
-                </button>
-              )}
+              
             </>
           )}
 
@@ -3628,14 +3608,7 @@ export default function BudgetsPortal({
             >
               <Plus size={14} /> + Redactar Informe Técnico
             </button>
-            {esCEO && documentosCorp.length > 0 && (
-              <button
-                onClick={vaciarTodosLosDocumentosACero}
-                style={btnActionSmall('#dc2626', '#ffffff')}
-              >
-                <Trash2 size={14} /> Vaciar Documentos a 0
-              </button>
-            )}
+            
           </div>
 
           {mostrarEditorDocumento && (
