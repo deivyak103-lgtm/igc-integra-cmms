@@ -10,6 +10,7 @@ import {
 import * as XLSX from 'xlsx';
 
 import CorporateLogo from '../../components/CorporateLogo';
+import { saveMasterBudgetV3 } from '../../services/treasuryV3Service';
 import { getZones, createZone, updateZone } from '../../services/assetsService';
 import { createBudget } from '../../services/financeService';
 
@@ -770,6 +771,23 @@ export default function SalesCatalogPortal({
 
     setCotizacionesEmitidas(nuevaListaQuotes);
     localStorage.setItem(STORAGE_KEYS.SALES_QUOTES, JSON.stringify(nuevaListaQuotes));
+    saveMasterBudgetV3({
+      legacySourceId: docId,
+      origen: 'VENTA_EQUIPOS',
+      codigo: cotizacionFinal.codigoOferta || docId,
+      fechaEmision: cotizacionFinal.fechaEmision,
+      clienteNombre: cotizacionFinal.clienteNombre || 'Cliente Ventas',
+      clienteRif: cotizacionFinal.rifCliente || '',
+      titulo: cotizacionFinal.tituloGeneralOferta || 'Cotización Venta de Equipos',
+      subtotalUsd: Number(cotizacionFinal.subtotalUSD || 0),
+      aplicaIva: Boolean(cotizacionFinal.aplicaIVA),
+      ivaUsd: Number(cotizacionFinal.ivaUSD || 0),
+      totalUsd: Number(cotizacionFinal.totalUSD || 0),
+      estado: 'EMITIDO',
+      esHistorico: false,
+      sinDesgloseHistorico: false,
+      costoHistoricoEstimadoUsd: Math.max(0, Number(cotizacionFinal.subtotalUSD || 0) - Number(cotizacionFinal.gananciaNetaEstimadaUSD || 0))
+    }, usuarioActivo).then(() => window.dispatchEvent(new CustomEvent('igc-treasury-v3-updated'))).catch(() => {});
     setCotizacionActivaParaImprimir(cotizacionFinal);
     setModalDatosClienteAbierto(false);
     setModoEdicionCotizacionId(null);

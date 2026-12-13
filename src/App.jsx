@@ -24,7 +24,7 @@ import CorporateLogo from './components/CorporateLogo';
 import CatalogManagerModal from './components/CatalogManagerModal';
 import CorporateChat from './components/CorporateChat';
 import LoginPortal, { CEO_MASTER_EMAILS } from './pages/auth/LoginPortal';
-import ExecutiveDashboard from './pages/dashboard/ExecutiveDashboard';
+import DashboardV3Container from './pages/dashboard/DashboardV3Container';
 
 import {
   LayoutDashboard,
@@ -131,7 +131,7 @@ const ZoneBuilder = React.lazy(() => import('./pages/assets/ZoneBuilder'));
 const EquipmentCatalog = React.lazy(() => import('./pages/assets/EquipmentCatalog'));
 const WorkOrders = React.lazy(() => import('./pages/maintenance/WorkOrders'));
 const PreventiveAlerts = React.lazy(() => import('./pages/maintenance/PreventiveAlerts'));
-const BudgetsPortal = React.lazy(() => import('./pages/finance/BudgetsPortal'));
+const BudgetsPortal = React.lazy(() => import('./pages/finance/BudgetsV3Container'));
 const ResourcesPortal = React.lazy(() => import('./pages/resources/ResourcesPortal'));
 const MobileFieldApp = React.lazy(() => import('./pages/mobile/MobileFieldApp'));
 const HelpdeskPortal = React.lazy(() => import('./pages/maintenance/HelpdeskPortal'));
@@ -2224,7 +2224,7 @@ export default function App() {
               }
             >
               {moduloActivo === 'MOD_1_BI' && esRolFinanciero && (
-                <ExecutiveDashboard {...propsUniversalesModulo} />
+                <DashboardV3Container {...propsUniversalesModulo} />
               )}
               {moduloActivo === 'MOD_2_ZONAS' && <ZoneBuilder {...propsUniversalesModulo} />}
               {moduloActivo === 'MOD_3_EQUIPOS' && (
