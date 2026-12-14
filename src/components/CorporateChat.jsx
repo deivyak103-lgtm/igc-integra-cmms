@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { db } from '../config/firebase';
+import { auth, db } from '../config/firebase';
 import {
   collection,
   onSnapshot,
@@ -11,6 +11,7 @@ import {
   doc,
   getDocs
 } from 'firebase/firestore';
+import { buildPublicDirectoryEntry } from '../shared/lib/directorySync';
 import {
   MessageSquare,
   Send,
@@ -30,6 +31,14 @@ const CANALES_CORPORATIVOS = [
   { id: 'CANAL_COMERCIAL', nombre: '💼 Comercial y Sedes', icono: Building2 },
   { id: 'CANAL_DIRECTIVA', nombre: '🛡️ Presidencia', icono: ShieldCheck }
 ];
+
+const ESTADOS_BLOQUEADOS = ['SUSPENDIDO', 'INACTIVO', 'RECHAZADO'];
+
+const esPerfilActivoInterno = (u) =>
+  Boolean(u) &&
+  u.aprobado === true &&
+  !ESTADOS_BLOQUEADOS.includes(u.estado) &&
+  u.rol !== 'AUDITOR_CLIENTE';
 
 export default function CorporateChat({
   usuarioActivo,
@@ -51,6 +60,8 @@ export default function CorporateChat({
   const [esUrgenteNFPA, setEsUrgenteNFPA] = useState(false);
   const finalChatRef = useRef(null);
 
+  const usuarioPuedeUsarChat = esPerfilActivoInterno(usuarioActivo);
+  const miUidActual = auth.currentUser?.uid || usuarioActivo?.uid || '';
   const miEmailActual = (
     usuarioActivo?.emailCorporativo ||
     usuarioActivo?.email ||
@@ -59,42 +70,58 @@ export default function CorporateChat({
   const miNombreActual = usuarioActivo?.nombre || 'Usuario IGC';
   const miCargoActual = usuarioActivo?.cargo || usuarioActivo?.rol || 'Personal IGC';
 
-  // Cargar directorio aprobado desde prop o desde Firestore igc_usuarios
+  // Cargar directorio interno sin PII desde prop sanitizada o desde Firestore igc_directorio_interno
   useEffect(() => {
-    if (Array.isArray(usuariosDirectorio) && usuariosDirectorio.length > 0) {
-      const aprobados = usuariosDirectorio.filter(
-        (u) => u?.aprobado !== false && u?.estado !== 'SUSPENDIDO'
-      );
-      setDirectorioInterno(aprobados);
-      return;
+    if (!usuarioPuedeUsarChat) {
+      setDirectorioInterno([]);
+      return undefined;
     }
 
-    if (!usuarioActivo?.aprobado) return;
+    const fallbackDesdeProps = Array.isArray(usuariosDirectorio)
+      ? usuariosDirectorio
+          .filter((u) => u?.aprobado === true && !ESTADOS_BLOQUEADOS.includes(u?.estado))
+          .map((u) => ({
+            ...buildPublicDirectoryEntry(u),
+            id: u.uid || u.id
+          }))
+      : [];
 
     let cancelado = false;
-    getDocs(collection(db, 'igc_usuarios'))
+
+    getDocs(collection(db, 'igc_directorio_interno'))
       .then((snap) => {
         if (cancelado) return;
         const lista = [];
         snap.forEach((d) => {
           const data = d.data() || {};
-          if (data.aprobado === true && data.estado !== 'SUSPENDIDO') {
-            lista.push({ id: d.id, ...data });
+          if (data.aprobado === true && !ESTADOS_BLOQUEADOS.includes(data.estado)) {
+            lista.push({ id: d.id, uid: data.uid || d.id, ...data });
           }
         });
-        setDirectorioInterno(lista);
+
+        if (lista.length > 0) {
+          setDirectorioInterno(lista);
+        } else {
+          // Fallback seguro si igc_directorio_interno aún está vacío antes de la primera sincronización
+          setDirectorioInterno(fallbackDesdeProps);
+        }
       })
       .catch(() => {
-        // Silencioso si no hay red
+        if (!cancelado) {
+          setDirectorioInterno(fallbackDesdeProps);
+        }
       });
 
     return () => {
       cancelado = true;
     };
-  }, [usuariosDirectorio, usuarioActivo?.aprobado]);
+  }, [usuariosDirectorio, usuarioPuedeUsarChat]);
 
   const contactosDM = directorioInterno.filter(
-    (u) => (u.email || '').toLowerCase() && (u.email || '').toLowerCase() !== miEmailActual
+    (u) =>
+      u.rol !== 'AUDITOR_CLIENTE' &&
+      (u.email || '').toLowerCase() &&
+      (u.email || '').toLowerCase() !== miEmailActual
   );
 
   useEffect(() => {
@@ -105,7 +132,7 @@ export default function CorporateChat({
 
   // Suscripción única en tiempo real a Firestore (igc_chat_messages)
   useEffect(() => {
-    if (!usuarioActivo?.aprobado) return undefined;
+    if (!usuarioPuedeUsarChat) return undefined;
 
     const q = query(
       collection(db, 'igc_chat_messages'),
@@ -131,7 +158,7 @@ export default function CorporateChat({
     return () => {
       unsubscribe();
     };
-  }, [usuarioActivo?.aprobado]);
+  }, [usuarioPuedeUsarChat]);
 
   useEffect(() => {
     if ((modoEmbebido || abierto) && finalChatRef.current) {
@@ -144,8 +171,11 @@ export default function CorporateChat({
 
   const enviarMensajeChat = async (e) => {
     e.preventDefault();
-    if (!nuevoTexto.trim() || !usuarioActivo?.aprobado) return;
+    if (!nuevoTexto.trim() || !usuarioPuedeUsarChat) return;
     if (modoChat === 'PRIVADO_DM' && !contactoSeleccionado) return;
+
+    const uidRemitente = auth.currentUser?.uid || usuarioActivo?.uid || '';
+    if (!uidRemitente) return;
 
     const ahora = new Date();
     const idMsg = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -159,9 +189,12 @@ export default function CorporateChat({
           ? canalActivo
           : [miEmailActual, destEmail].sort().join('__'),
       canal: modoChat === 'GRUPAL' ? canalActivo : 'PRIVADO_1A1',
+      remitenteUid: uidRemitente,
       remitenteNombre: miNombreActual,
       remitenteEmail: miEmailActual,
       remitenteCargo: miCargoActual,
+      destinatarioUid:
+        modoChat === 'PRIVADO_DM' ? contactoSeleccionado?.uid || contactoSeleccionado?.id || '' : '',
       destinatarioEmail: modoChat === 'PRIVADO_DM' ? destEmail : 'TODOS',
       destinatarioNombre:
         modoChat === 'PRIVADO_DM'
@@ -191,7 +224,11 @@ export default function CorporateChat({
 
   const eliminarMensaje = async (msg) => {
     if (!msg?.id) return;
-    const esAutor = (msg.remitenteEmail || msg.autorEmail || '').toLowerCase() === miEmailActual;
+    const coincideUid = Boolean(miUidActual && msg.remitenteUid && msg.remitenteUid === miUidActual);
+    const coincideEmailLegacy =
+      !msg.remitenteUid &&
+      (msg.remitenteEmail || msg.autorEmail || '').toLowerCase() === miEmailActual;
+    const esAutor = coincideUid || coincideEmailLegacy;
     if (!esCEO && !esAutor) return;
 
     try {
@@ -225,7 +262,7 @@ export default function CorporateChat({
     );
   });
 
-  if (!modoEmbebido && !abierto) {
+  if (!usuarioPuedeUsarChat || (!modoEmbebido && !abierto)) {
     return null;
   }
 
@@ -398,7 +435,7 @@ export default function CorporateChat({
           </div>
         ) : contactosDM.length === 0 ? (
           <div style={{ fontSize: '11.5px', color: '#64748b', fontWeight: '600', padding: '4px' }}>
-            No hay otros usuarios aprobados disponibles aún para chat privado.
+            No hay otros usuarios sincronizados en el directorio interno para chat privado.
           </div>
         ) : (
           <select
@@ -416,7 +453,7 @@ export default function CorporateChat({
             }}
           >
             {contactosDM.map((u) => (
-              <option key={u.id || u.email} value={(u.email || '').toLowerCase()}>
+              <option key={u.uid || u.id || u.email} value={(u.email || '').toLowerCase()}>
                 🔒 {u.nombre} ({u.cargo || u.rol})
               </option>
             ))}
@@ -451,7 +488,9 @@ export default function CorporateChat({
         ) : (
           mensajesFiltrados.map((m) => {
             const autorEmail = (m.remitenteEmail || m.autorEmail || '').toLowerCase();
-            const esMio = autorEmail === miEmailActual;
+            const esMio =
+              (miUidActual && m.remitenteUid && m.remitenteUid === miUidActual) ||
+              (!m.remitenteUid && autorEmail === miEmailActual);
             const urgente = m.prioridad === 'URGENTE_NFPA99';
 
             return (

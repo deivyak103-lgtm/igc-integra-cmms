@@ -1,7 +1,8 @@
-﻿import React, { useState } from 'react';
+﻿import React, { useState, Suspense } from 'react';
 import { TrendingUp, Calculator, Receipt, FileText } from 'lucide-react';
 import MasterBudgetsV3Panel from '../../components/MasterBudgetsV3Panel';
-import BudgetsPortal from './BudgetsPortal';
+
+const BudgetsPortal = React.lazy(() => import('./BudgetsPortal'));
 
 export default function BudgetsV3Container(props) {
   const esFiscal = props.modoModulo === 'FISCAL' || props.initialTab === 'fiscal';
@@ -41,7 +42,11 @@ export default function BudgetsV3Container(props) {
               gap: '6px'
             }}
           >
-            {esFiscal ? <Receipt size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} /> : <TrendingUp size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} />}
+            {esFiscal ? (
+              <Receipt size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} />
+            ) : (
+              <TrendingUp size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} />
+            )}
             {esFiscal
               ? 'Centro Maestro Fiscal SENIAT y Cobros v3'
               : 'Cartera Maestra Unificada (M6 + M12 + Históricos)'}
@@ -64,7 +69,11 @@ export default function BudgetsV3Container(props) {
               gap: '6px'
             }}
           >
-            {esFiscal ? <FileText size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} /> : <Calculator size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} />}
+            {esFiscal ? (
+              <FileText size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} />
+            ) : (
+              <Calculator size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} />
+            )}
             {esFiscal
               ? 'Libro de Gastos y Compras / Portal Fiscal Clásico'
               : 'Constructor Detallado de Propuestas APU e Informes PDF'}
@@ -75,7 +84,15 @@ export default function BudgetsV3Container(props) {
       {vista === 'MAESTRO_V3' ? (
         <MasterBudgetsV3Panel {...props} modoInicial={esFiscal ? 'FISCAL' : 'COMERCIAL'} />
       ) : (
-        <BudgetsPortal {...props} />
+        <Suspense
+          fallback={
+            <div style={{ padding: '32px', textAlign: 'center', fontWeight: '700' }}>
+              Cargando constructor comercial y fiscal...
+            </div>
+          }
+        >
+          <BudgetsPortal {...props} />
+        </Suspense>
       )}
     </div>
   );

@@ -1,10 +1,18 @@
-﻿import React, { useState } from 'react';
+﻿import React, { useState, useEffect, Suspense } from 'react';
 import { Wallet, LayoutDashboard } from 'lucide-react';
 import TreasuryV3Panel from '../../components/TreasuryV3Panel';
-import ExecutiveDashboard from './ExecutiveDashboard';
+
+const ExecutiveDashboard = React.lazy(() => import('./ExecutiveDashboard'));
 
 export default function DashboardV3Container(props) {
+  const esContadoraSeniat = props.usuarioActivo?.rol === 'CONTADORA_SENIAT';
   const [vista, setVista] = useState('TESORERIA_V3');
+
+  useEffect(() => {
+    if (esContadoraSeniat && vista === 'CMMS_LEGACY') {
+      setVista('TESORERIA_V3');
+    }
+  }, [esContadoraSeniat, vista]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -44,26 +52,28 @@ export default function DashboardV3Container(props) {
             Tesorería Multi-Caja v3 (USD / Bs / Bancos)
           </button>
 
-          <button
-            type="button"
-            onClick={() => setVista('CMMS_LEGACY')}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: 'none',
-              backgroundColor: vista === 'CMMS_LEGACY' ? '#0f172a' : '#f1f5f9',
-              color: vista === 'CMMS_LEGACY' ? '#ffffff' : '#334155',
-              fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            <LayoutDashboard size={15} color={vista === 'CMMS_LEGACY' ? '#38bdf8' : '#64748b'} />
-            KPIs Operativos CMMS (OTs, Activos y Kardex)
-          </button>
+          {!esContadoraSeniat && (
+            <button
+              type="button"
+              onClick={() => setVista('CMMS_LEGACY')}
+              style={{
+                padding: '8px 14px',
+                borderRadius: '8px',
+                border: 'none',
+                backgroundColor: vista === 'CMMS_LEGACY' ? '#0f172a' : '#f1f5f9',
+                color: vista === 'CMMS_LEGACY' ? '#ffffff' : '#334155',
+                fontSize: '12px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px'
+              }}
+            >
+              <LayoutDashboard size={15} color={vista === 'CMMS_LEGACY' ? '#38bdf8' : '#64748b'} />
+              KPIs Operativos CMMS (OTs, Activos y Kardex)
+            </button>
+          )}
         </div>
 
         <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>
@@ -71,10 +81,18 @@ export default function DashboardV3Container(props) {
         </span>
       </div>
 
-      {vista === 'TESORERIA_V3' ? (
+      {vista === 'TESORERIA_V3' || esContadoraSeniat ? (
         <TreasuryV3Panel {...props} />
       ) : (
-        <ExecutiveDashboard {...props} />
+        <Suspense
+          fallback={
+            <div style={{ padding: '32px', textAlign: 'center', fontWeight: '700' }}>
+              Cargando tablero operativo CMMS...
+            </div>
+          }
+        >
+          <ExecutiveDashboard {...props} />
+        </Suspense>
       )}
     </div>
   );

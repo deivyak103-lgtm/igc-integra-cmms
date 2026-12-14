@@ -11,7 +11,6 @@ import {
   createPreventivePlan,
   updatePreventivePlan,
   deletePreventivePlan,
-  clearAllPreventivePlansToZero,
   linkPlanToTargets,
   executePreventivePlanCycle,
   UNIDADES_FRECUENCIA,
@@ -394,26 +393,6 @@ export default function PreventiveAlerts({
     });
     await cargarDatosConfiabilidad();
     mostrarAlerta(`🗑️ Plan "${plan.codigo}" eliminado definitivamente de la biblioteca.`);
-  };
-
-  const vaciarTodosLosPlanesACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODOS los Planes Preventivos para dejar la biblioteca en 0 absoluto?'
-      )
-    ) {
-      return;
-    }
-    await clearAllPreventivePlansToZero();
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 5 - Ingeniería de Confiabilidad',
-      tipoRegistro: 'Vaciado Total de Planes Preventivos a Cero',
-      codigo: 'RESET-PLANES',
-      nombre: 'Todos los Planes Preventivos',
-      detalle: `Se eliminaron ${planes.length} planes preventivos.`
-    });
-    setPlanes([]);
-    mostrarAlerta('✅ Biblioteca de Planes Preventivos en 0 absoluto.');
   };
 
   // ============================================================================

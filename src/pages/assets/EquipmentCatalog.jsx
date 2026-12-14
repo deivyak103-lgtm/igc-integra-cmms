@@ -615,46 +615,6 @@ export default function EquipmentCatalog({
     mostrarAlerta(`🗑️ Activo "${eq.nombre}" eliminado definitivamente.`);
   };
 
-  const vaciarParqueTecnologicoACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODOS los equipos del Parque Tecnológico para dejar el inventario en 0 absoluto?'
-      )
-    ) {
-      return;
-    }
-
-    const ids = equipos.map((e) => e.id);
-    agregarEquiposABorrados([
-      ...ids,
-      'eq-cmc-001',
-      'eq-cmc-002',
-      'eq-cmc-003',
-      'eq-cmc-004'
-    ]);
-    localStorage.setItem('igc_equipment_cache', JSON.stringify([]));
-    setEquipos([]);
-    setEquipoSeleccionado(null);
-
-    for (const idB of ids) {
-      try {
-        await deleteDoc(doc(db, 'equipment', idB)).catch(() => {});
-      } catch {
-        // Ignorar
-      }
-    }
-
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 3 - Parque Tecnológico 360°',
-      tipoRegistro: 'Vaciado Total de Equipos a Cero',
-      codigo: 'RESET-EQUIPOS',
-      nombre: 'Todos los Equipos del Parque Tecnológico',
-      detalle: `Se eliminaron ${ids.length} activos tecnológicos.`
-    });
-
-    mostrarAlerta('✅ Parque Tecnológico vaciado a 0 absoluto.');
-  };
-
   const abrirSubmenuAcciones = (eq, tipoInicial = 'MENU') => {
     setEquipoSeleccionado(eq);
     setModalAccionRapida({

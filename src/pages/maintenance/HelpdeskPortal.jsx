@@ -621,48 +621,6 @@ export default function HelpdeskPortal({
     );
   };
 
-  const vaciarTodosLosTicketsACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODOS los tickets de emergencia para dejar el Centro de Control SLA en 0 absoluto?'
-      )
-    ) {
-      return;
-    }
-
-    const idsActuales = tickets.map((t) => t.id);
-    agregarIdsTicketsEliminados([
-      ...idsActuales,
-      'tkt-hcc-001',
-      'tkt-cmc-002'
-    ]);
-
-    setTickets([]);
-    setTicketConsultadoCliente(null);
-    localStorage.setItem(STORAGE_KEY_TICKETS, JSON.stringify([]));
-
-    for (const idBorrar of idsActuales) {
-      try {
-        await Promise.all([
-          deleteDoc(doc(db, 'helpdeskTickets', idBorrar)).catch(() => {}),
-          deleteDoc(doc(db, 'ticketsSla', idBorrar)).catch(() => {})
-        ]);
-      } catch {
-        // Ignorar
-      }
-    }
-
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 10 - Mesa de Ayuda QR y SLA',
-      tipoRegistro: 'Vaciado Total de Tickets SLA a Cero',
-      codigo: 'RESET-SLA',
-      nombre: 'Todos los Tickets de Mesa de Ayuda',
-      detalle: `Se eliminaron ${idsActuales.length} llamadas de emergencia dejando el módulo en 0.`
-    });
-
-    mostrarAlerta('✅ Centro de Control SLA en 0 absoluto.');
-  };
-
   const exportarAuditoriaSLAExcel = () => {
     const filas = ticketsFiltradosTabla.map((t) => {
       const info = evaluarEstadoSLATicket(t);
@@ -699,7 +657,7 @@ export default function HelpdeskPortal({
     sedes[0] || {
       codigo: 'IGC',
       nombre: sedeActivaNombre || 'CONSOLIDADO GENERAL DE SEDES',
-      rifCliente: 'J-507899632',
+      rifCliente: '',
       direccionFiscal: 'Caracas, Distrito Capital',
       telefonoCliente: '0212-0000000',
       atencionContacto: 'Dirección Médica / Ingeniería'
@@ -1189,25 +1147,6 @@ export default function HelpdeskPortal({
                 style={{ ...inputStyle, paddingLeft: '34px' }}
               />
             </div>
-
-            <button
-              onClick={() => setModoVista('PORTAL_QR_CLIENTE')}
-              style={{
-                padding: '9px 14px',
-                backgroundColor: '#0284c7',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-            >
-              <Plus size={15} /> + Simular Nuevo Ticket QR de Clínica
-            </button>
           </div>
 
           {/* Listado de Tickets */}

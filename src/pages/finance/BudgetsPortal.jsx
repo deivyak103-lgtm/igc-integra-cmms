@@ -6,7 +6,6 @@ import {
   createBudget,
   updateBudget,
   deleteBudget,
-  clearAllBudgetsToZero,
   convertBudgetToWorkOrder,
   getMasterCatalog,
   saveMasterCatalogItem,
@@ -16,7 +15,6 @@ import {
   getCorporateDocuments,
   saveCorporateDocument,
   deleteCorporateDocument,
-  clearAllCorporateDocsToZero,
   getAuthorizedSigners,
   saveUserSignature,
   toggleUserSignaturePermission,
@@ -938,28 +936,6 @@ export default function BudgetsPortal({
     mostrarAlerta(`🗑️ Propuesta ${b.codigo || b.code} eliminada definitivamente.`);
   };
 
-  const vaciarTodasLasPropuestasACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODAS las Propuestas Comerciales para dejar el listado en 0 absoluto?'
-      )
-    ) {
-      return;
-    }
-
-    await clearAllBudgetsToZero();
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 6 - Gestión Comercial (APU)',
-      tipoRegistro: 'Vaciado Total de Propuestas a Cero',
-      codigo: 'RESET-PROPUESTAS',
-      nombre: 'Todas las Propuestas Comerciales',
-      detalle: `Se eliminaron ${presupuestos.length} propuestas comerciales.`
-    });
-
-    setPresupuestos([]);
-    mostrarAlerta('✅ Todas las propuestas han sido eliminadas (Módulo en 0).');
-  };
-
   const imprimirPropuestaOficialPDF = (presupuesto) => {
     setModoImpresionPDF('PROPUESTA');
     setPresupuestoParaImprimir(presupuesto);
@@ -1072,28 +1048,6 @@ export default function BudgetsPortal({
 
     await cargarTodoElPortal();
     mostrarAlerta(`🗑️ Documento ${docItem.codigoDocumento} eliminado definitivamente.`);
-  };
-
-  const vaciarTodosLosDocumentosACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODOS los Informes y Cartas Corporativas para dejar la tabla en 0?'
-      )
-    ) {
-      return;
-    }
-
-    await clearAllCorporateDocsToZero();
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 6 - Informes y Cartas Corporativas',
-      tipoRegistro: 'Vaciado Total de Informes y Cartas',
-      codigo: 'RESET-DOCS',
-      nombre: 'Todos los Informes y Cartas',
-      detalle: `Se eliminaron ${documentosCorp.length} documentos.`
-    });
-
-    setDocumentosCorp([]);
-    mostrarAlerta('✅ Informes y Cartas vaciados a 0.');
   };
 
   const imprimirDocumentoCorporativoPDF = (docItem) => {

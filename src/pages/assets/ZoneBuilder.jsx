@@ -10,7 +10,6 @@ import {
   createZone,
   updateZone,
   deleteZone,
-  clearAllZonesToZero,
   buildZoneHierarchyTree
 } from '../../services/assetsService';
 
@@ -500,40 +499,6 @@ export default function ZoneBuilder({
     mostrarMensaje(
       `🗑️ Localización "${nodo.nombre}" eliminada definitivamente de Firebase y registrada en Auditoría.`
     );
-  };
-
-  // Botón de reseteo a cero para el CEO
-  const vaciarTodasLasSedesACero = async () => {
-    const todasLasOTs = await obtenerOrdenesTrabajoActivas();
-    if (todasLasOTs.length > 0) {
-      const folios = todasLasOTs.map((o) => o.folio || o.id).join(', ');
-      const forzar = window.confirm(
-        `⚠️ Se detectaron ${todasLasOTs.length} Orden(es) de Trabajo (${folios}).\n\n¿Deseas forzar el vaciado total de TODAS las sedes y áreas a 0 absoluto de todas formas?`
-      );
-      if (!forzar) return;
-    } else {
-      if (
-        !window.confirm(
-          '⚠️ ¿Estás seguro de eliminar TODAS las sedes y áreas para dejar el Módulo 2 en 0 absoluto? Esta acción quedará registrada en la Bitácora de Auditoría.'
-        )
-      ) {
-        return;
-      }
-    }
-
-    await clearAllZonesToZero();
-    await ejecutarRegistroAuditoria({
-      modulo: 'Módulo 2 - Clientes, Sedes y Arquitectura',
-      tipoRegistro: 'Vaciado Total de Sedes a Cero',
-      codigo: 'RESET-ZONAS',
-      nombre: 'Todas las Sedes y Sub-Áreas',
-      detalle: `Se vaciaron las ${zonas.length} localizaciones dejando el árbol en 0.`
-    });
-
-    setZonas([]);
-    setNodoSeleccionado(null);
-    if (onSedesChange) onSedesChange();
-    mostrarMensaje('✅ Todas las sedes y áreas han sido eliminadas de Firebase (Catastro en 0).');
   };
 
   // ============================================================================

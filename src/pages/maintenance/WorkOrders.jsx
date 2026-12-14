@@ -334,7 +334,7 @@ export default function WorkOrders({
         });
       }
 
-      // Deduplicar por Folio (si existían dos copias de OT-00104, conservar solo la más reciente y borrar el duplicado en nube)
+      // Deduplicar en memoria por Folio conservando la copia más reciente (sin deleteDoc automático silencioso en nube)
       const mapaPorFolio = new Map();
       for (const item of mapaPorId.values()) {
         const claveFolio = item.folio ? String(item.folio).trim().toUpperCase() : item.id;
@@ -345,15 +345,7 @@ export default function WorkOrders({
           const fechaNueva = String(item.updatedAt || item.createdAt || '');
           const fechaExistente = String(existente.updatedAt || existente.createdAt || '');
           if (fechaNueva > fechaExistente) {
-            // Eliminar silenciosamente el duplicado viejo de Firebase
-            if (existente.id && existente.id !== item.id) {
-              deleteDoc(doc(db, 'workOrders', existente.id)).catch(() => {});
-            }
             mapaPorFolio.set(claveFolio, item);
-          } else {
-            if (item.id && item.id !== existente.id) {
-              deleteDoc(doc(db, 'workOrders', item.id)).catch(() => {});
-            }
           }
         }
       }
@@ -975,65 +967,6 @@ export default function WorkOrders({
     });
 
     mostrarAlerta(`🗑️ Orden ${ot.folio} eliminada definitivamente de Firebase y registrada en Auditoría.`);
-  };
-
-  // Vaciar todas las OTs a 0 absoluto (Para reiniciar el contador en OT-00100)
-  const vaciarTodasLasOTsACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas eliminar TODAS las Órdenes de Trabajo para dejar el tablero en 0 y reiniciar el correlativo en OT-00100?'
-      )
-    ) {
-      return;
-    }
-
-    const idsActuales = ordenes.map((o) => o.id);
-    const foliosActuales = ordenes.map((o) => (o.folio ? `FOLIO_${o.folio}` : null));
-    agregarIdsEliminadosOT([
-      ...idsActuales,
-      ...foliosActuales,
-      'ot-cmc-101',
-      'ot-cmc-102',
-      'ot-cmc-103'
-    ]);
-
-    setOrdenes([]);
-    setOtSeleccionadaDetalle(null);
-    localStorage.setItem(STORAGE_KEYS_OTS.CACHE, JSON.stringify([]));
-
-    try {
-      const [snapWO, snapOTEsp] = await Promise.all([
-        getDocs(collection(db, 'workOrders')).catch(() => null),
-        getDocs(collection(db, 'ordenes_trabajo')).catch(() => null)
-      ]);
-
-      const promesas = [];
-      if (snapWO) {
-        snapWO.forEach((d) => {
-          agregarIdsEliminadosOT([d.id]);
-          promesas.push(deleteDoc(doc(db, 'workOrders', d.id)).catch(() => {}));
-        });
-      }
-      if (snapOTEsp) {
-        snapOTEsp.forEach((d) => {
-          agregarIdsEliminadosOT([d.id]);
-          promesas.push(deleteDoc(doc(db, 'ordenes_trabajo', d.id)).catch(() => {}));
-        });
-      }
-      await Promise.all(promesas);
-    } catch {
-      // Ignorar
-    }
-
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 4 - Órdenes de Trabajo',
-      tipoRegistro: 'Reinicio de Tablero OTs a Cero',
-      codigo: 'RESET-OTS-100',
-      nombre: 'Todas las Órdenes de Trabajo',
-      detalle: `Se eliminaron todas las OTs. Próximo correlativo reiniciado a OT-00100.`
-    });
-
-    mostrarAlerta('✅ Tablero de OTs en 0 absoluto. La próxima orden iniciará en OT-00100.');
   };
 
   // Envío por Zoho Mail

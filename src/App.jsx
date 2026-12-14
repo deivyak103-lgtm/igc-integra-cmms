@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, Suspense } from 'react';
-import { initializeApp, getApps } from 'firebase/app';
+import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import {
   getAuth,
   onAuthStateChanged,
@@ -12,7 +12,6 @@ import {
   collection,
   getDocs,
   updateDoc,
-  deleteDoc,
   setDoc,
   doc,
   getDoc,
@@ -24,7 +23,7 @@ import CorporateLogo from './components/CorporateLogo';
 import CatalogManagerModal from './components/CatalogManagerModal';
 import CorporateChat from './components/CorporateChat';
 import LoginPortal, { CEO_MASTER_EMAILS } from './pages/auth/LoginPortal';
-import DashboardV3Container from './pages/dashboard/DashboardV3Container';
+import { syncUserToInternalDirectory } from './shared/lib/directorySync';
 
 import {
   LayoutDashboard,
@@ -57,14 +56,35 @@ import {
   FileText,
   Menu,
   X,
-  Clock
+  Clock,
+  RotateCcw
 } from 'lucide-react';
 
 // Tiempo máximo de inactividad permitido: 30 minutos
 const INACTIVIDAD_LIMITE_MS = 30 * 60 * 1000;
+const INACTIVIDAD_THROTTLE_MS = 1000;
+const STORAGE_KEY_LAST_ACTIVITY = 'igc_last_activity_ts';
+const ESTADOS_NO_AUTORIZADOS = ['SUSPENDIDO', 'INACTIVO', 'RECHAZADO'];
+
+const esEstadoAprobadoConsistente = (aprobado, estado) =>
+  aprobado === true && !ESTADOS_NO_AUTORIZADOS.includes(estado);
+
+const limpiarEstadoSensibleAlCerrarSesion = () => {
+  if (typeof window !== 'undefined') {
+    window.__igcActiveUserProfile = null;
+  }
+  try {
+    localStorage.removeItem('igc_firma_ceo_base64');
+    localStorage.removeItem('igc_chat_cache_v1');
+    localStorage.removeItem('igc_internal_chat_v1');
+    localStorage.removeItem(STORAGE_KEY_LAST_ACTIVITY);
+  } catch {
+    // Ignorar errores de storage restringido
+  }
+};
 
 // ============================================================================
-// MOTOR GLOBAL DE AUDITORÍA INMUTABLE (igc_audit_logs)
+// MOTOR GLOBAL DE AUDITORÍA FORENSE INMUTABLE (igc_audit_logs)
 // ============================================================================
 export const registrarAuditoriaBorrado = async ({
   modulo = 'General',
@@ -80,10 +100,21 @@ export const registrarAuditoriaBorrado = async ({
       (typeof window !== 'undefined' ? window.__igcActiveUserProfile : null) ||
       null;
     const fbCurrent = auth.currentUser;
+    const uidVerificado = fbCurrent?.uid || usrActivo?.uid || '';
+
+    if (!uidVerificado) {
+      console.warn('Auditoría omitida: no existe sesión Firebase Auth activa.');
+      return null;
+    }
 
     const ahora = new Date();
+    const idAuditoria =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? 'audit-' + crypto.randomUUID()
+        : 'audit-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+
     const nuevoLog = {
-      id: 'audit-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      id: idAuditoria,
       fechaISO: ahora.toISOString(),
       fechaLegible: ahora.toLocaleDateString('es-VE'),
       horaLegible: ahora.toLocaleTimeString('es-VE', {
@@ -91,22 +122,28 @@ export const registrarAuditoriaBorrado = async ({
         minute: '2-digit',
         second: '2-digit'
       }),
-      usuarioUid: usrActivo?.uid || fbCurrent?.uid || 'uid-desconocido',
-      usuarioNombre:
-        usrActivo?.nombre || fbCurrent?.displayName || fbCurrent?.email || 'Usuario Autenticado',
-      usuarioEmail: (usrActivo?.email || fbCurrent?.email || 'sin-correo').toLowerCase(),
-      usuarioRol: usrActivo?.rol || 'OPERADOR',
+      usuarioUid: uidVerificado,
+      usuarioNombre: String(
+        usrActivo?.nombre || fbCurrent?.displayName || fbCurrent?.email || 'Usuario Autenticado'
+      ).slice(0, 190),
+      usuarioEmail: String(
+        usrActivo?.email || fbCurrent?.email || 'sin-correo@igcintegra.com'
+      )
+        .toLowerCase()
+        .slice(0, 190),
+      usuarioRol: String(usrActivo?.rol || 'OPERADOR').slice(0, 75),
       modulo: String(modulo || 'General').slice(0, 140),
       tipoRegistro: String(tipoRegistro || 'Registro').slice(0, 140),
       codigo: String(codigo || 'S/C').slice(0, 100),
       nombre: String(nombre || 'Elemento eliminado').slice(0, 200),
-      detalle: String(detalle || 'Eliminación ejecutada por el usuario').slice(0, 1000)
+      detalle: String(detalle || 'Acción ejecutada por el usuario').slice(0, 1000)
     };
 
     try {
       await setDoc(doc(db, 'igc_audit_logs', nuevoLog.id), nuevoLog);
     } catch (err) {
-      console.warn('No fue posible registrar auditoría en Firestore:', err?.code || err);
+      console.warn('No fue posible persistir auditoría en Firestore:', err?.code || err);
+      return null;
     }
 
     if (typeof window !== 'undefined' && typeof window.onAuditLogAddedIGC === 'function') {
@@ -115,7 +152,7 @@ export const registrarAuditoriaBorrado = async ({
 
     return nuevoLog;
   } catch (err) {
-    console.error('Error registrando auditoría de borrado:', err);
+    console.error('Error registrando auditoría forense:', err);
     return null;
   }
 };
@@ -127,6 +164,9 @@ if (typeof window !== 'undefined') {
 // ============================================================================
 // CARGA PEREZOSA (LAZY LOADING) DE LOS MÓDULOS CORPORATIVOS
 // ============================================================================
+const DashboardV3Container = React.lazy(() =>
+  import('./pages/dashboard/DashboardV3Container')
+);
 const ZoneBuilder = React.lazy(() => import('./pages/assets/ZoneBuilder'));
 const EquipmentCatalog = React.lazy(() => import('./pages/assets/EquipmentCatalog'));
 const WorkOrders = React.lazy(() => import('./pages/maintenance/WorkOrders'));
@@ -242,8 +282,12 @@ class EscudoAntiPantallaBlanca extends React.Component {
 
             <button
               onClick={() => {
-                localStorage.removeItem('igc_zones_cache');
-                localStorage.removeItem('igc_sede_activa_id');
+                try {
+                  localStorage.removeItem('igc_zones_cache');
+                  localStorage.removeItem('igc_sede_activa_id');
+                } catch {
+                  // Ignorar
+                }
                 this.setState({ tieneError: false, detalleError: '' });
                 window.location.reload();
               }}
@@ -278,7 +322,12 @@ const ROLES_SISTEMA = [
   'AUDITOR_CLIENTE'
 ];
 
-const ROLES_FINANCIEROS = ['CEO', 'ADMINISTRACION_FINANZAS', 'CONTADORA_SENIAT'];
+const ROLES_ACCESO_FINANCIERO = [
+  'DIRECTOR_OPERACIONES',
+  'COORDINADOR_SEDE',
+  'ADMINISTRACION_FINANZAS',
+  'CONTADORA_SENIAT'
+];
 
 const ESPECIALIDADES_TECNICAS = [
   'Ingeniería Hospitalaria (NFPA 99)',
@@ -334,29 +383,36 @@ export default function App() {
   const [cargandoSesionAuth, setCargandoSesionAuth] = useState(true);
   const [usuarioActivo, setUsuarioActivo] = useState(null);
   const [avisoCierreInactividad, setAvisoCierreInactividad] = useState('');
+  const [avisoReconexionPerfil, setAvisoReconexionPerfil] = useState('');
 
-  // 2. Navegación de los 12 Módulos Corporativos
+  // 2. Navegación de los 11 Módulos de Escritorio
   const [moduloActivo, setModuloActivo] = useState('MOD_4_OTS');
   const [menuLateralAbierto, setMenuLateralAbierto] = useState(true);
 
   // 3. Selector Global de Sede Activa
   const [sedesDisponibles, setSedesDisponibles] = useState([]);
   const [sedeActivaId, setSedeActivaId] = useState(() => {
-    return localStorage.getItem('igc_sede_activa_id') || 'TODAS';
+    try {
+      return localStorage.getItem('igc_sede_activa_id') || 'TODAS';
+    } catch {
+      return 'TODAS';
+    }
   });
 
-  // 4. Panel Exclusivo CEO: Usuarios, Solicitudes, Crear Directo y Bitácora de Auditoría
+  // 4. Panel Exclusivo CEO: Usuarios, Solicitudes, Suspendidos, Crear Directo y Auditoría
   const [modalUsuariosAbierto, setModalUsuariosAbierto] = useState(false);
   const [modalCatalogosAbierto, setModalCatalogosAbierto] = useState(false);
   const [tabUsuarios, setTabUsuarios] = useState('DIRECTORIO');
   const [usuariosRegistrados, setUsuariosRegistrados] = useState([]);
   const [solicitudesPendientes, setSolicitudesPendientes] = useState([]);
+  const [usuariosSuspendidos, setUsuariosSuspendidos] = useState([]);
   const [rolesSeleccionadosAprobacion, setRolesSeleccionadosAprobacion] = useState({});
   const [bitacoraBorrados, setBitacoraBorrados] = useState([]);
   const [notificacionGlobal, setNotificacionGlobal] = useState('');
   const [creandoUsuarioDirecto, setCreandoUsuarioDirecto] = useState(false);
+  const [sincronizandoDirectorio, setSincronizandoDirectorio] = useState(false);
 
-  // Modal para editar ficha corporativa / enviar enlace de restablecimiento de clave
+  // Modal para editar ficha corporativa
   const [modalFichaUsuario, setModalFichaUsuario] = useState({
     abierto: false,
     usuario: null,
@@ -365,7 +421,7 @@ export default function App() {
     nuevoCargo: ''
   });
 
-  // Formulario de Creación Directa desde Presidencia (usa instancia secundaria Firebase Auth, sin guardar password en Firestore)
+  // Formulario de Creación Directa desde Presidencia
   const [nuevoUsuarioCEO, setNuevoUsuarioCEO] = useState({
     nombre: '',
     cedula: '',
@@ -387,6 +443,34 @@ export default function App() {
   const [conteoMensajesChat, setConteoMensajesChat] = useState(0);
 
   const ultimaActividadMsRef = useRef(Date.now());
+  const ultimoThrottleActividadRef = useRef(0);
+  const usuarioActivoRef = useRef(null);
+  const moduloInicializadoUidRef = useRef(null);
+  const ceoDirectorioSincronizadoUidRef = useRef(null);
+  const notificacionTimerRef = useRef(null);
+
+  useEffect(() => {
+    usuarioActivoRef.current = usuarioActivo;
+  }, [usuarioActivo]);
+
+  useEffect(() => {
+    return () => {
+      if (notificacionTimerRef.current) {
+        clearTimeout(notificacionTimerRef.current);
+      }
+    };
+  }, []);
+
+  const mostrarMensaje = (texto) => {
+    if (notificacionTimerRef.current) {
+      clearTimeout(notificacionTimerRef.current);
+    }
+    setNotificacionGlobal(texto);
+    notificacionTimerRef.current = setTimeout(() => {
+      setNotificacionGlobal('');
+      notificacionTimerRef.current = null;
+    }, 4400);
+  };
 
   // Purga inicial de almacenamiento legacy inseguro en localStorage
   useEffect(() => {
@@ -419,6 +503,10 @@ export default function App() {
 
       if (!fbUser) {
         setUsuarioActivo(null);
+        usuarioActivoRef.current = null;
+        moduloInicializadoUidRef.current = null;
+        ceoDirectorioSincronizadoUidRef.current = null;
+        setAvisoReconexionPerfil('');
         if (typeof window !== 'undefined') {
           window.__igcActiveUserProfile = null;
         }
@@ -433,6 +521,8 @@ export default function App() {
       unsubPerfil = onSnapshot(
         refPerfil,
         async (docSnap) => {
+          setAvisoReconexionPerfil('');
+
           if (!docSnap.exists()) {
             if (esCorreoCEO) {
               const perfilCEO = {
@@ -455,13 +545,14 @@ export default function App() {
               };
               try {
                 await setDoc(refPerfil, perfilCEO);
+                await syncUserToInternalDirectory(fbUser.uid, perfilCEO).catch(() => {});
               } catch (err) {
                 console.error('Error creando perfil inicial CEO:', err);
               }
               const sesionCEO = { id: fbUser.uid, ...perfilCEO };
               setUsuarioActivo(sesionCEO);
+              usuarioActivoRef.current = sesionCEO;
               if (typeof window !== 'undefined') window.__igcActiveUserProfile = sesionCEO;
-              setModuloActivo('MOD_1_BI');
               setCargandoSesionAuth(false);
               return;
             }
@@ -480,6 +571,7 @@ export default function App() {
               permisoFirma: false
             };
             setUsuarioActivo(perfilPendienteMem);
+            usuarioActivoRef.current = perfilPendienteMem;
             if (typeof window !== 'undefined') window.__igcActiveUserProfile = perfilPendienteMem;
             setCargandoSesionAuth(false);
 
@@ -489,27 +581,31 @@ export default function App() {
                   const verificacion = await getDoc(refPerfil);
                   if (!verificacion.exists() && auth.currentUser?.uid === fbUser.uid) {
                     const ahora = new Date().toISOString();
-                    await setDoc(refPerfil, {
-                      uid: fbUser.uid,
-                      email: emailAuth,
-                      emailCorporativo: emailAuth,
-                      nombre: fbUser.displayName || emailAuth.split('@')[0] || 'Solicitante',
-                      cargo: 'Técnico de Campo',
-                      especialidad: 'Ingeniería Hospitalaria (NFPA 99)',
-                      rol: 'TECNICO_CAMPO',
-                      aprobado: false,
-                      estado: 'PENDIENTE',
-                      permisoFirma: false,
-                      sedeAsignada: 'TODAS',
-                      fechaSolicitud: ahora,
-                      createdAt: ahora,
-                      updatedAt: ahora
-                    });
+                    await setDoc(
+                      refPerfil,
+                      {
+                        uid: fbUser.uid,
+                        email: emailAuth,
+                        emailCorporativo: emailAuth,
+                        nombre: fbUser.displayName || emailAuth.split('@')[0] || 'Solicitante',
+                        cargo: 'Técnico de Campo',
+                        especialidad: 'Ingeniería Hospitalaria (NFPA 99)',
+                        rol: 'TECNICO_CAMPO',
+                        aprobado: false,
+                        estado: 'PENDIENTE',
+                        permisoFirma: false,
+                        sedeAsignada: 'TODAS',
+                        fechaSolicitud: ahora,
+                        createdAt: ahora,
+                        updatedAt: ahora
+                      },
+                      { merge: true }
+                    );
                   }
                 } catch (err) {
                   console.warn('Verificación diferida de perfil:', err?.code || err);
                 }
-              }, 1600);
+              }, 3000);
             }
             return;
           }
@@ -522,35 +618,11 @@ export default function App() {
           const rawData = docSnap.data() || {};
           const { password: _legacyPassword, ...datosLimpios } = rawData;
 
-          // Si el documento antiguo tenía un campo password heredado y el usuario es CEO, limpiarlo
-          if ('password' in rawData && esCorreoCEO) {
-            updateDoc(refPerfil, { password: deleteField() }).catch(() => {});
-          }
-
-          // Salvaguarda de arranque CEO
-          if (
-            esCorreoCEO &&
-            (datosLimpios.aprobado !== true ||
-              datosLimpios.rol !== 'CEO' ||
-              datosLimpios.estado !== 'ACTIVO')
-          ) {
-            setDoc(
-              refPerfil,
-              {
-                rol: 'CEO',
-                aprobado: true,
-                estado: 'ACTIVO',
-                permisoFirma: true,
-                updatedAt: new Date().toISOString()
-              },
-              { merge: true }
-            ).catch(() => {});
-          }
-
           const rolEfectivo = esCorreoCEO ? 'CEO' : datosLimpios.rol || 'TECNICO_CAMPO';
+          const estadoEfectivo = esCorreoCEO ? 'ACTIVO' : datosLimpios.estado || 'PENDIENTE';
           const aprobadoEfectivo = esCorreoCEO
             ? true
-            : datosLimpios.aprobado === true && datosLimpios.estado !== 'SUSPENDIDO';
+            : esEstadoAprobadoConsistente(datosLimpios.aprobado, estadoEfectivo);
 
           const perfilConsolidado = {
             ...datosLimpios,
@@ -560,23 +632,17 @@ export default function App() {
             emailCorporativo: emailAuth,
             rol: rolEfectivo,
             aprobado: aprobadoEfectivo,
-            estado: esCorreoCEO ? 'ACTIVO' : datosLimpios.estado || 'PENDIENTE',
+            estado: estadoEfectivo,
             permisoFirma: esCorreoCEO ? true : Boolean(datosLimpios.permisoFirma)
           };
 
-          setUsuarioActivo((prev) => {
-            const recienAutenticado = !prev || prev.uid !== perfilConsolidado.uid || !prev.aprobado;
-            if (recienAutenticado && aprobadoEfectivo) {
-              if (rolEfectivo === 'CONTADORA_SENIAT' || rolEfectivo === 'ADMINISTRACION_FINANZAS') {
-                setModuloActivo('MOD_7_SENIAT');
-              } else if (rolEfectivo === 'CEO') {
-                setModuloActivo('MOD_1_BI');
-              } else {
-                setModuloActivo('MOD_4_OTS');
-              }
-            }
-            return perfilConsolidado;
-          });
+          if (esCorreoCEO && ceoDirectorioSincronizadoUidRef.current !== fbUser.uid) {
+            ceoDirectorioSincronizadoUidRef.current = fbUser.uid;
+            syncUserToInternalDirectory(fbUser.uid, perfilConsolidado).catch(() => {});
+          }
+
+          setUsuarioActivo(perfilConsolidado);
+          usuarioActivoRef.current = perfilConsolidado;
 
           if (typeof window !== 'undefined') {
             window.__igcActiveUserProfile = perfilConsolidado;
@@ -585,6 +651,21 @@ export default function App() {
         },
         (errorSnap) => {
           console.error('Error leyendo perfil Zero-Trust:', errorSnap);
+          const actualEnMemoria = usuarioActivoRef.current;
+
+          // Si ya existía una sesión aprobada en memoria, NO degradarla a PENDIENTE ante microcortes
+          if (
+            actualEnMemoria &&
+            actualEnMemoria.uid === fbUser.uid &&
+            esEstadoAprobadoConsistente(actualEnMemoria.aprobado, actualEnMemoria.estado)
+          ) {
+            setAvisoReconexionPerfil(
+              'Reconectando verificación de perfil con Cloud Firestore. Tu sesión activa se mantiene en memoria.'
+            );
+            setCargandoSesionAuth(false);
+            return;
+          }
+
           if (esCorreoCEO) {
             const perfilEmergenciaCEO = {
               id: fbUser.uid,
@@ -602,8 +683,9 @@ export default function App() {
               permisoFirma: true
             };
             setUsuarioActivo(perfilEmergenciaCEO);
+            usuarioActivoRef.current = perfilEmergenciaCEO;
           } else {
-            setUsuarioActivo({
+            const pendienteFallback = {
               id: fbUser.uid,
               uid: fbUser.uid,
               email: emailAuth,
@@ -611,7 +693,9 @@ export default function App() {
               rol: 'TECNICO_CAMPO',
               aprobado: false,
               estado: 'PENDIENTE'
-            });
+            };
+            setUsuarioActivo(pendienteFallback);
+            usuarioActivoRef.current = pendienteFallback;
           }
           setCargandoSesionAuth(false);
         }
@@ -625,16 +709,81 @@ export default function App() {
     };
   }, []);
 
+  const miEmailActual = (
+    usuarioActivo?.emailCorporativo ||
+    usuarioActivo?.email ||
+    ''
+  ).toLowerCase();
+
+  // Permisos RBAC consistentes en todo App.jsx
+  const usuarioEstaAprobado =
+    Boolean(usuarioActivo) &&
+    esEstadoAprobadoConsistente(usuarioActivo.aprobado, usuarioActivo.estado);
+
+  const esCEO =
+    usuarioEstaAprobado &&
+    (usuarioActivo?.rol === 'CEO' || CEO_MASTER_EMAILS.includes(miEmailActual));
+
+  const esRolFinanciero =
+    usuarioEstaAprobado &&
+    (esCEO || ROLES_ACCESO_FINANCIERO.includes(usuarioActivo?.rol));
+
+  const esRolContable =
+    usuarioEstaAprobado &&
+    (usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS' ||
+      usuarioActivo?.rol === 'CONTADORA_SENIAT');
+
+  const esAuditorCliente =
+    usuarioEstaAprobado && usuarioActivo?.rol === 'AUDITOR_CLIENTE';
+
+  // Asignación inicial de módulo fuera de cualquier updater de setState (seguro en React 19 StrictMode)
+  useEffect(() => {
+    if (!usuarioEstaAprobado || !usuarioActivo?.uid) return;
+    if (moduloInicializadoUidRef.current === usuarioActivo.uid) return;
+
+    moduloInicializadoUidRef.current = usuarioActivo.uid;
+    const rol = usuarioActivo.rol;
+
+    if (rol === 'CONTADORA_SENIAT' || rol === 'ADMINISTRACION_FINANZAS') {
+      setModuloActivo('MOD_7_SENIAT');
+    } else if (rol === 'CEO' || rol === 'DIRECTOR_OPERACIONES' || rol === 'COORDINADOR_SEDE') {
+      setModuloActivo('MOD_1_BI');
+    } else {
+      setModuloActivo('MOD_4_OTS');
+    }
+  }, [usuarioEstaAprobado, usuarioActivo?.uid, usuarioActivo?.rol]);
+
   // ============================================================================
-  // CIERRE AUTOMÁTICO DE SESIÓN POR INACTIVIDAD TRAS 30 MINUTOS
+  // CIERRE AUTOMÁTICO POR INACTIVIDAD (30 MIN) CON THROTTLE 1s Y SYNC MULTIPESTAÑA
   // ============================================================================
   useEffect(() => {
-    if (!usuarioActivo) return undefined;
+    if (!usuarioActivo?.uid) return undefined;
 
-    ultimaActividadMsRef.current = Date.now();
     let timerId = null;
 
+    const leerUltimaActividadCompartida = () => {
+      let compartida = 0;
+      try {
+        compartida = Number(localStorage.getItem(STORAGE_KEY_LAST_ACTIVITY) || 0);
+      } catch {
+        compartida = 0;
+      }
+      return Math.max(ultimaActividadMsRef.current, compartida || 0);
+    };
+
     const ejecutarCierrePorInactividad = async () => {
+      const ultimaGlobal = leerUltimaActividadCompartida();
+      const restante = INACTIVIDAD_LIMITE_MS - (Date.now() - ultimaGlobal);
+
+      // Si otra pestaña estuvo activa recientemente, reprogramar sin cerrar la sesión activa
+      if (restante > 1000) {
+        ultimaActividadMsRef.current = ultimaGlobal;
+        if (timerId) clearTimeout(timerId);
+        timerId = setTimeout(ejecutarCierrePorInactividad, restante);
+        return;
+      }
+
+      limpiarEstadoSensibleAlCerrarSesion();
       try {
         await signOut(auth);
       } catch (err) {
@@ -642,27 +791,58 @@ export default function App() {
       }
       setUsuarioActivo(null);
       setModalUsuariosAbierto(false);
+      setModalCatalogosAbierto(false);
       setChatAbierto(false);
       setAvisoCierreInactividad(
         'Por seguridad corporativa Zero-Trust, tu sesión se cerró automáticamente tras 30 minutos de inactividad.'
       );
     };
 
-    const reiniciarTemporizador = () => {
-      ultimaActividadMsRef.current = Date.now();
+    const programarTemporizador = (duracionMs = INACTIVIDAD_LIMITE_MS) => {
       if (timerId) clearTimeout(timerId);
-      timerId = setTimeout(ejecutarCierrePorInactividad, INACTIVIDAD_LIMITE_MS);
+      timerId = setTimeout(ejecutarCierrePorInactividad, Math.max(1000, duracionMs));
+    };
+
+    const registrarActividadLocal = (forzar = false) => {
+      const ahora = Date.now();
+      if (!forzar && ahora - ultimoThrottleActividadRef.current < INACTIVIDAD_THROTTLE_MS) {
+        return;
+      }
+      ultimoThrottleActividadRef.current = ahora;
+      ultimaActividadMsRef.current = ahora;
+      try {
+        localStorage.setItem(STORAGE_KEY_LAST_ACTIVITY, String(ahora));
+      } catch {
+        // Ignorar
+      }
+      programarTemporizador(INACTIVIDAD_LIMITE_MS);
+    };
+
+    const manejarStorageExterno = (ev) => {
+      if (ev.key === STORAGE_KEY_LAST_ACTIVITY && ev.newValue) {
+        const tsExterno = Number(ev.newValue);
+        if (!Number.isNaN(tsExterno) && tsExterno > ultimaActividadMsRef.current) {
+          ultimaActividadMsRef.current = tsExterno;
+          const restante = INACTIVIDAD_LIMITE_MS - (Date.now() - tsExterno);
+          if (restante > 0) {
+            programarTemporizador(restante);
+          }
+        }
+      }
     };
 
     const verificarAlVolverAPestana = () => {
       if (document.visibilityState === 'visible') {
-        if (Date.now() - ultimaActividadMsRef.current >= INACTIVIDAD_LIMITE_MS) {
+        const ultimaGlobal = leerUltimaActividadCompartida();
+        if (Date.now() - ultimaGlobal >= INACTIVIDAD_LIMITE_MS) {
           ejecutarCierrePorInactividad();
         } else {
-          reiniciarTemporizador();
+          registrarActividadLocal(true);
         }
       }
     };
+
+    const manejarEventoUsuario = () => registrarActividadLocal(false);
 
     const eventosActividad = [
       'mousemove',
@@ -674,46 +854,21 @@ export default function App() {
     ];
 
     eventosActividad.forEach((ev) =>
-      window.addEventListener(ev, reiniciarTemporizador, { passive: true })
+      window.addEventListener(ev, manejarEventoUsuario, { passive: true })
     );
+    window.addEventListener('storage', manejarStorageExterno);
     document.addEventListener('visibilitychange', verificarAlVolverAPestana);
-    reiniciarTemporizador();
+    registrarActividadLocal(true);
 
     return () => {
       if (timerId) clearTimeout(timerId);
       eventosActividad.forEach((ev) =>
-        window.removeEventListener(ev, reiniciarTemporizador)
+        window.removeEventListener(ev, manejarEventoUsuario)
       );
+      window.removeEventListener('storage', manejarStorageExterno);
       document.removeEventListener('visibilitychange', verificarAlVolverAPestana);
     };
   }, [usuarioActivo?.uid]);
-
-  const miEmailActual = (
-    usuarioActivo?.emailCorporativo ||
-    usuarioActivo?.email ||
-    ''
-  ).toLowerCase();
-
-  // Permisos RBAC derivados estrictamente del perfil aprobado
-  const usuarioEstaAprobado =
-    Boolean(usuarioActivo) &&
-    usuarioActivo.aprobado === true &&
-    usuarioActivo.estado !== 'SUSPENDIDO';
-
-  const esCEO =
-    usuarioEstaAprobado &&
-    (usuarioActivo?.rol === 'CEO' || CEO_MASTER_EMAILS.includes(miEmailActual));
-
-  const esRolFinanciero =
-    usuarioEstaAprobado &&
-    (esCEO || ROLES_FINANCIEROS.includes(usuarioActivo?.rol)) ||
-    usuarioActivo?.rol === 'DIRECTOR_OPERACIONES' ||
-    usuarioActivo?.rol === 'COORDINADOR_SEDE';
-
-  const esRolContable =
-    usuarioEstaAprobado &&
-    (usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS' ||
-      usuarioActivo?.rol === 'CONTADORA_SENIAT');
 
   useEffect(() => {
     window.onAuditLogAddedIGC = (nuevoLog) => {
@@ -727,21 +882,22 @@ export default function App() {
     };
   }, []);
 
-  // IMPORTANTE ZERO-TRUST: Ninguna lectura a colecciones de Firestore si aprobado !== true
+  // IMPORTANTE ZERO-TRUST: Carga inicial única por sesión aprobada (sin recargar en cada cambio de moduloActivo)
   useEffect(() => {
     if (!usuarioEstaAprobado) return;
 
     cargarSedesGlobales();
-    cargarUsuariosYSolicitudes();
+    if (!esAuditorCliente) {
+      cargarUsuariosYSolicitudes();
+    } else {
+      setUsuariosRegistrados([]);
+      setSolicitudesPendientes([]);
+      setUsuariosSuspendidos([]);
+    }
     if (esCEO) {
       cargarBitacoraAuditoria();
     }
-  }, [usuarioEstaAprobado, usuarioActivo?.uid, moduloActivo, esCEO]);
-
-  const mostrarMensaje = (texto) => {
-    setNotificacionGlobal(texto);
-    setTimeout(() => setNotificacionGlobal(''), 4400);
-  };
+  }, [usuarioEstaAprobado, usuarioActivo?.uid, esCEO, esAuditorCliente]);
 
   // ============================================================================
   // CARGA DE BITÁCORA INMUTABLE DE AUDITORÍA (SOLO CEO)
@@ -760,7 +916,7 @@ export default function App() {
   };
 
   // ============================================================================
-  // CARGA DE SEDES RAÍZ DESDE FIRESTORE (SOLO USUARIOS APROBADOS)
+  // CARGA DE SEDES RAÍZ DESDE FIRESTORE (SIN SEDES ZOMBIS DE LOCALSTORAGE)
   // ============================================================================
   const cargarSedesGlobales = async () => {
     if (!usuarioEstaAprobado) return;
@@ -781,7 +937,7 @@ export default function App() {
         leyoNubeExitosamente = true;
         snap.forEach((d) => {
           if (idsEliminados.has(d.id)) return;
-          const data = d.data();
+          const data = d.data() || {};
           if (
             !data.parentId ||
             data.parentId === 'ROOT' ||
@@ -792,28 +948,45 @@ export default function App() {
           }
         });
       } catch (e) {
-        console.warn('Usando sedes en caché local:', e);
+        console.warn('Usando respaldo offline de sedes:', e?.code || e);
       }
 
-      const locales = JSON.parse(localStorage.getItem('igc_zones_cache') || '[]');
-      if (Array.isArray(locales)) {
-        locales.forEach((z) => {
-          if (!z || !z.id || idsEliminados.has(z.id)) return;
-          if (!z.parentId || z.parentId === 'ROOT' || z.tipo === 'SEDE' || z.tipo === 'CLIENTE') {
-            if (!leyoNubeExitosamente || !mapaSedes.has(z.id)) {
+      if (leyoNubeExitosamente) {
+        const listaNube = Array.from(mapaSedes.values());
+        setSedesDisponibles(listaNube);
+        try {
+          localStorage.setItem('igc_zones_cache', JSON.stringify(listaNube));
+        } catch {
+          // Ignorar
+        }
+        if (sedeActivaId !== 'TODAS' && !listaNube.some((s) => s.id === sedeActivaId)) {
+          setSedeActivaId('TODAS');
+          try {
+            localStorage.setItem('igc_sede_activa_id', 'TODAS');
+          } catch {
+            // Ignorar
+          }
+        }
+        return;
+      }
+
+      // Solo si Firestore falló (!leyoNubeExitosamente), usar caché local offline
+      try {
+        const locales = JSON.parse(localStorage.getItem('igc_zones_cache') || '[]');
+        if (Array.isArray(locales)) {
+          locales.forEach((z) => {
+            if (!z || !z.id || idsEliminados.has(z.id)) return;
+            if (!z.parentId || z.parentId === 'ROOT' || z.tipo === 'SEDE' || z.tipo === 'CLIENTE') {
               mapaSedes.set(z.id, z);
             }
-          }
-        });
+          });
+        }
+      } catch {
+        // Ignorar
       }
 
-      const lista = Array.from(mapaSedes.values());
-      setSedesDisponibles(lista);
-
-      if (sedeActivaId !== 'TODAS' && !lista.some((s) => s.id === sedeActivaId)) {
-        setSedeActivaId('TODAS');
-        localStorage.setItem('igc_sede_activa_id', 'TODAS');
-      }
+      const listaFallback = Array.from(mapaSedes.values());
+      setSedesDisponibles(listaFallback);
     } catch (error) {
       console.error('Error cargando sedes:', error);
       setSedesDisponibles([]);
@@ -821,13 +994,39 @@ export default function App() {
   };
 
   // ============================================================================
-  // GESTIÓN DE USUARIOS Y SOLICITUDES EN FIRESTORE (SIN LOCALSTORAGE NI CLAVES)
+  // GESTIÓN DE DIRECTORIO INTERNO SIN PII vs PANEL COMPLETO CEO (igc_usuarios)
   // ============================================================================
   const cargarUsuariosYSolicitudes = async () => {
-    if (!usuarioEstaAprobado) return;
+    if (!usuarioEstaAprobado || esAuditorCliente) return;
+
+    // Personal interno no-CEO lee exclusivamente igc_directorio_interno (sin PII)
+    if (!esCEO) {
+      try {
+        const activosInternos = [];
+        const snapDir = await getDocs(collection(db, 'igc_directorio_interno'));
+        snapDir.forEach((d) => {
+          const data = d.data() || {};
+          if (esEstadoAprobadoConsistente(data.aprobado, data.estado)) {
+            activosInternos.push({
+              ...data,
+              id: d.id,
+              uid: data.uid || d.id
+            });
+          }
+        });
+        setUsuariosRegistrados(activosInternos);
+        setSolicitudesPendientes([]);
+        setUsuariosSuspendidos([]);
+      } catch (err) {
+        console.warn('Directorio interno no disponible:', err?.code || err);
+      }
+      return;
+    }
+
     try {
       const aprobados = [];
       const pendientes = [];
+      const suspendidos = [];
 
       const snapU = await getDocs(collection(db, 'igc_usuarios'));
       snapU.forEach((d) => {
@@ -837,54 +1036,59 @@ export default function App() {
         if (!correo) return;
 
         const esCuentaMaestra = CEO_MASTER_EMAILS.includes(correo);
-        if (esCuentaMaestra && 'password' in raw && esCEO) {
-          updateDoc(doc(db, 'igc_usuarios', d.id), { password: deleteField() }).catch(() => {});
-        }
-
+        const estadoNormalizado = esCuentaMaestra
+          ? 'ACTIVO'
+          : String(perfil.estado || 'PENDIENTE').toUpperCase();
         const item = {
           ...perfil,
           id: d.id,
+          uid: perfil.uid || d.id,
           email: correo,
-          aprobado: esCuentaMaestra ? true : perfil.aprobado === true,
+          estado: estadoNormalizado,
+          aprobado: esCuentaMaestra
+            ? true
+            : esEstadoAprobadoConsistente(perfil.aprobado, estadoNormalizado),
           rol: esCuentaMaestra ? 'CEO' : perfil.rol || 'TECNICO_CAMPO'
         };
 
-        if (item.aprobado === true && item.estado !== 'SUSPENDIDO' && item.estado !== 'PENDIENTE') {
+        if (!esCuentaMaestra && ESTADOS_NO_AUTORIZADOS.includes(estadoNormalizado)) {
+          suspendidos.push({ ...item, origenColeccion: 'igc_usuarios' });
+        } else if (item.aprobado === true && estadoNormalizado !== 'PENDIENTE') {
           aprobados.push(item);
-        } else if (item.estado !== 'SUSPENDIDO' && item.estado !== 'RECHAZADO') {
+        } else {
           pendientes.push({ ...item, origenColeccion: 'igc_usuarios' });
         }
       });
 
-      // Si es CEO, revisar también si quedó alguna solicitud legacy en igc_solicitudes_usuarios
-      if (esCEO) {
-        try {
-          const snapS = await getDocs(collection(db, 'igc_solicitudes_usuarios'));
-          snapS.forEach((d) => {
-            const raw = d.data() || {};
-            const { password: _discard, ...sol } = raw;
-            if (
-              sol.estado === 'PENDIENTE' &&
-              !pendientes.some((p) => p.email === (sol.email || '').toLowerCase()) &&
-              !aprobados.some((a) => a.email === (sol.email || '').toLowerCase())
-            ) {
-              pendientes.push({
-                ...sol,
-                id: d.id,
-                email: (sol.email || '').toLowerCase(),
-                origenColeccion: 'igc_solicitudes_usuarios'
-              });
-            }
-          });
-        } catch {
-          // Ignorar si no existen solicitudes legacy
-        }
-      }
-
       setUsuariosRegistrados(aprobados);
       setSolicitudesPendientes(pendientes);
+      setUsuariosSuspendidos(suspendidos);
     } catch (error) {
       console.error('Error cargando directorio de usuarios desde Firestore:', error);
+    }
+  };
+
+  const sincronizarDirectorioCompletoCEO = async () => {
+    if (!esCEO) return;
+    setSincronizandoDirectorio(true);
+    try {
+      const todos = [...usuariosRegistrados, ...usuariosSuspendidos];
+      let contador = 0;
+      for (const u of todos) {
+        const uidDestino = u.uid || u.id;
+        if (uidDestino) {
+          await syncUserToInternalDirectory(uidDestino, u);
+          contador += 1;
+        }
+      }
+      mostrarMensaje(
+        `Directorio interno sin PII sincronizado (${contador} perfil(es) actualizados en igc_directorio_interno).`
+      );
+    } catch (err) {
+      console.error('Error sincronizando directorio interno:', err);
+      alert('No fue posible sincronizar igc_directorio_interno: ' + (err?.message || err));
+    } finally {
+      setSincronizandoDirectorio(false);
     }
   };
 
@@ -907,15 +1111,22 @@ export default function App() {
     if (!esCEO || !modalFichaUsuario.usuario) return;
 
     const usr = modalFichaUsuario.usuario;
+    const ahoraISO = new Date().toISOString();
     const cambios = {
       telefono: modalFichaUsuario.nuevoTelefono.trim(),
       cedula: modalFichaUsuario.nuevaCedula.trim().toUpperCase(),
       cargo: modalFichaUsuario.nuevoCargo.trim() || usr.cargo || '',
-      updatedAt: new Date().toISOString()
+      updatedAt: ahoraISO,
+      password: deleteField()
     };
 
     try {
       await updateDoc(doc(db, 'igc_usuarios', usr.id), cambios);
+      await syncUserToInternalDirectory(usr.uid || usr.id, {
+        ...usr,
+        cargo: cambios.cargo,
+        updatedAt: ahoraISO
+      });
       await cargarUsuariosYSolicitudes();
       setModalFichaUsuario({
         abierto: false,
@@ -935,12 +1146,22 @@ export default function App() {
     if (!esCEO || !usr?.email) return;
     try {
       await sendPasswordResetEmail(auth, usr.email);
+      await registrarAuditoriaBorrado({
+        modulo: 'Seguridad Firebase Auth (CEO)',
+        tipoRegistro: 'Envío de Restablecimiento de Clave',
+        codigo: usr.cedula || usr.rol || 'AUTH-RESET',
+        nombre: usr.nombre || usr.email,
+        detalle: `Enlace oficial de restablecimiento enviado a ${usr.email}`,
+        usuario: usuarioActivo
+      });
       mostrarMensaje(
         `Enlace oficial de cambio de contraseña enviado a ${usr.email} vía Firebase Auth.`
       );
     } catch (err) {
       console.error('Error enviando correo de restablecimiento:', err);
-      alert('No se pudo enviar el correo de restablecimiento. Verifica que el correo exista en Firebase Auth.');
+      alert(
+        'No se pudo enviar el correo de restablecimiento. Verifica que el correo exista en Firebase Auth.'
+      );
     }
   };
 
@@ -951,17 +1172,42 @@ export default function App() {
       return;
     }
 
+    if (nuevoRol === 'CEO') {
+      const confirmarCEO = window.confirm(
+        `⚠️ PRIVILEGIO MÁXIMO (CEO): ¿Confirmas otorgar autoridad total de Presidencia (rol CEO) a ${usr.nombre} (${usr.email})?`
+      );
+      if (!confirmarCEO) return;
+    }
+
+    const rolAnterior = usr.rol || 'TECNICO_CAMPO';
+    const ahoraISO = new Date().toISOString();
+
     try {
       await updateDoc(doc(db, 'igc_usuarios', usr.id), {
         rol: nuevoRol,
-        updatedAt: new Date().toISOString()
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+      await syncUserToInternalDirectory(usr.uid || usr.id, {
+        ...usr,
+        rol: nuevoRol,
+        updatedAt: ahoraISO
       });
       setUsuariosRegistrados((prev) =>
         prev.map((u) => (u.id === usr.id ? { ...u, rol: nuevoRol } : u))
       );
+      await registrarAuditoriaBorrado({
+        modulo: 'Directorio RBAC (CEO)',
+        tipoRegistro: 'Cambio de Rol RBAC',
+        codigo: usr.cedula || nuevoRol,
+        nombre: usr.nombre || usr.email,
+        detalle: `Rol modificado de ${rolAnterior} a ${nuevoRol} para ${usr.email}`,
+        usuario: usuarioActivo
+      });
       mostrarMensaje(`Rol de ${usr.nombre} actualizado a ${nuevoRol}.`);
     } catch (err) {
       console.error('Error cambiando rol:', err);
+      alert('No fue posible actualizar el rol del usuario en Firestore.');
     }
   };
 
@@ -977,17 +1223,34 @@ export default function App() {
     }
 
     const nuevoEstadoPermiso = !usr.permisoFirma;
+    const ahoraISO = new Date().toISOString();
 
     try {
       await updateDoc(doc(db, 'igc_usuarios', usr.id), {
         permisoFirma: nuevoEstadoPermiso,
-        updatedAt: new Date().toISOString()
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+      await syncUserToInternalDirectory(usr.uid || usr.id, {
+        ...usr,
+        permisoFirma: nuevoEstadoPermiso,
+        updatedAt: ahoraISO
       });
       setUsuariosRegistrados((prev) =>
         prev.map((u) =>
           u.id === usr.id ? { ...u, permisoFirma: nuevoEstadoPermiso } : u
         )
       );
+      await registrarAuditoriaBorrado({
+        modulo: 'Firmas Autorizadas (CEO)',
+        tipoRegistro: nuevoEstadoPermiso
+          ? 'Permiso de Firma Habilitado'
+          : 'Permiso de Firma Revocado',
+        codigo: usr.cedula || usr.rol || 'FIRMA',
+        nombre: usr.nombre || usr.email,
+        detalle: `Permiso de firma ${nuevoEstadoPermiso ? 'habilitado' : 'revocado'} para ${usr.email}`,
+        usuario: usuarioActivo
+      });
       mostrarMensaje(
         nuevoEstadoPermiso
           ? `Permiso de firma habilitado para ${usr.nombre}.`
@@ -995,41 +1258,89 @@ export default function App() {
       );
     } catch (err) {
       console.error('Error actualizando permiso de firma:', err);
+      alert('No fue posible actualizar el permiso de firma en Firestore.');
     }
   };
 
   const subirFirmaParaUsuario = (usr, e) => {
     if (!esCEO) return;
-    const file = e.target.files?.[0];
+    const inputEl = e?.target;
+    const resetearInput = () => {
+      if (inputEl) inputEl.value = '';
+    };
+
+    const file = inputEl?.files?.[0];
     if (!file) return;
 
+    if (!file.type || !file.type.startsWith('image/')) {
+      alert('Formato inválido: selecciona únicamente un archivo de imagen (PNG, JPG o WEBP).');
+      resetearInput();
+      return;
+    }
+
+    if (file.size > 2 * 1024 * 1024) {
+      alert('La imagen de la firma supera el tamaño máximo permitido de 2 MB.');
+      resetearInput();
+      return;
+    }
+
     const reader = new FileReader();
+    reader.onerror = () => {
+      alert('No fue posible leer el archivo de imagen seleccionado.');
+      resetearInput();
+    };
+
     reader.onload = (ev) => {
       const img = new Image();
+      img.onerror = () => {
+        alert('El archivo seleccionado no es una imagen válida.');
+        resetearInput();
+      };
+
       img.onload = async () => {
-        const canvas = document.createElement('canvas');
-        const maxW = 400;
-        const scale = img.width > maxW ? maxW / img.width : 1;
-        canvas.width = img.width * scale;
-        canvas.height = img.height * scale;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const base64Firma = canvas.toDataURL('image/png');
-
-        if (CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase())) {
-          localStorage.setItem('igc_firma_ceo_base64', base64Firma);
-        }
-
         try {
+          const canvas = document.createElement('canvas');
+          const maxW = 400;
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          canvas.width = img.width * scale;
+          canvas.height = img.height * scale;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const base64Firma = canvas.toDataURL('image/png');
+
+          if (base64Firma.length > 600000) {
+            alert('La firma procesada excede el límite de seguridad permitido en Firestore (600 KB).');
+            resetearInput();
+            return;
+          }
+
+          if (CEO_MASTER_EMAILS.includes((usr.email || '').toLowerCase())) {
+            try {
+              localStorage.setItem('igc_firma_ceo_base64', base64Firma);
+            } catch {
+              // Ignorar
+            }
+          }
+
+          const ahoraISO = new Date().toISOString();
           await setDoc(
             doc(db, 'igc_usuarios', usr.id),
             {
               firmaImagenBase64: base64Firma,
               permisoFirma: true,
-              fechaActualizacionFirma: new Date().toISOString()
+              fechaActualizacionFirma: ahoraISO,
+              updatedAt: ahoraISO,
+              password: deleteField()
             },
             { merge: true }
           );
+
+          await syncUserToInternalDirectory(usr.uid || usr.id, {
+            ...usr,
+            permisoFirma: true,
+            updatedAt: ahoraISO
+          });
+
           setUsuariosRegistrados((prev) =>
             prev.map((u) =>
               u.id === usr.id
@@ -1037,9 +1348,22 @@ export default function App() {
                 : u
             )
           );
+
+          await registrarAuditoriaBorrado({
+            modulo: 'Firmas Autorizadas (CEO)',
+            tipoRegistro: 'Carga de Firma Digital',
+            codigo: usr.cedula || usr.rol || 'FIRMA-IMG',
+            nombre: usr.nombre || usr.email,
+            detalle: `Firma digital actualizada y permiso activado para ${usr.email}`,
+            usuario: usuarioActivo
+          });
+
           mostrarMensaje(`Firma digital cargada y activada para ${usr.nombre}.`);
         } catch (err) {
           console.error('Error guardando firma digital en Firestore:', err);
+          alert('No fue posible guardar la firma digital en Firestore.');
+        } finally {
+          resetearInput();
         }
       };
       img.src = ev.target.result;
@@ -1048,52 +1372,59 @@ export default function App() {
   };
 
   // ============================================================================
-  // APROBACIÓN Y RECHAZO DE SOLICITUDES ZERO-TRUST (EXCLUSIVO CEO)
+  // APROBACIÓN, RECHAZO Y REACTIVACIÓN ZERO-TRUST (EXCLUSIVO CEO)
   // ============================================================================
   const aprobarSolicitudUsuario = async (solicitud) => {
     if (!esCEO) return;
+
+    if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
+      alert(
+        'Esta es una solicitud heredada sin UID de Firebase Authentication. Créala desde la pestaña "+ Crear Usuario Firebase Auth (CEO)" para vincularla a un UID real.'
+      );
+      return;
+    }
 
     const rolElegido =
       rolesSeleccionadosAprobacion[solicitud.id] ||
       solicitud.rol ||
       'TECNICO_CAMPO';
 
+    if (rolElegido === 'CEO') {
+      const confirmarCEO = window.confirm(
+        `⚠️ PRIVILEGIO MÁXIMO (CEO): ¿Confirmas aprobar a ${solicitud.nombre} (${solicitud.email}) con rol CEO?`
+      );
+      if (!confirmarCEO) return;
+    }
+
     try {
       const ahoraISO = new Date().toISOString();
 
-      if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
-        await setDoc(doc(db, 'igc_usuarios', solicitud.id), {
-          nombre: solicitud.nombre || 'Usuario',
-          cedula: solicitud.cedula || '',
-          fechaNacimiento: solicitud.fechaNacimiento || '',
-          sexo: solicitud.sexo || 'Masculino',
-          direccion: solicitud.direccion || '',
-          telefono: solicitud.telefono || '',
-          email: (solicitud.email || '').toLowerCase(),
-          emailCorporativo: (solicitud.email || '').toLowerCase(),
-          cargo: solicitud.cargo || 'Técnico de Campo',
-          especialidad: solicitud.especialidad || ESPECIALIDADES_TECNICAS[0],
-          rol: rolElegido,
-          aprobado: true,
-          estado: 'ACTIVO',
-          permisoFirma: false,
-          sedeAsignada: 'TODAS',
-          fechaAprobacion: ahoraISO,
-          aprobadoPor: miEmailActual,
-          updatedAt: ahoraISO
-        });
-        await deleteDoc(doc(db, 'igc_solicitudes_usuarios', solicitud.id)).catch(() => {});
-      } else {
-        await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
-          rol: rolElegido,
-          aprobado: true,
-          estado: 'ACTIVO',
-          fechaAprobacion: ahoraISO,
-          aprobadoPor: miEmailActual,
-          updatedAt: ahoraISO,
-          password: deleteField()
-        });
-      }
+      await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
+        rol: rolElegido,
+        aprobado: true,
+        estado: 'ACTIVO',
+        fechaAprobacion: ahoraISO,
+        aprobadoPor: miEmailActual,
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+
+      await syncUserToInternalDirectory(solicitud.uid || solicitud.id, {
+        ...solicitud,
+        rol: rolElegido,
+        aprobado: true,
+        estado: 'ACTIVO',
+        updatedAt: ahoraISO
+      });
+
+      await registrarAuditoriaBorrado({
+        modulo: 'Control de Usuarios (CEO)',
+        tipoRegistro: 'Solicitud de Acceso Aprobada',
+        codigo: solicitud.cedula || rolElegido,
+        nombre: solicitud.nombre || solicitud.email,
+        detalle: `Acceso aprobado para ${solicitud.email} con rol ${rolElegido}`,
+        usuario: usuarioActivo
+      });
 
       await cargarUsuariosYSolicitudes();
       mostrarMensaje(`Usuario ${solicitud.nombre} aprobado con rol ${rolElegido}.`);
@@ -1106,16 +1437,26 @@ export default function App() {
   const rechazarSolicitudUsuario = async (solicitud) => {
     if (!esCEO) return;
 
+    if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
+      alert('Solicitud heredada congelada en solo archivo histórico.');
+      return;
+    }
+
     try {
-      if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
-        await deleteDoc(doc(db, 'igc_solicitudes_usuarios', solicitud.id)).catch(() => {});
-      } else {
-        await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
-          aprobado: false,
-          estado: 'RECHAZADO',
-          updatedAt: new Date().toISOString()
-        });
-      }
+      const ahoraISO = new Date().toISOString();
+      await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
+        aprobado: false,
+        estado: 'RECHAZADO',
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+
+      await syncUserToInternalDirectory(solicitud.uid || solicitud.id, {
+        ...solicitud,
+        aprobado: false,
+        estado: 'RECHAZADO',
+        updatedAt: ahoraISO
+      }).catch(() => {});
 
       await registrarAuditoriaBorrado({
         modulo: 'Control de Usuarios (CEO)',
@@ -1130,6 +1471,56 @@ export default function App() {
       mostrarMensaje(`Solicitud de ${solicitud.nombre} rechazada y auditada.`);
     } catch (error) {
       console.error('Error al rechazar solicitud:', error);
+      alert('No fue posible rechazar la solicitud en Firestore.');
+    }
+  };
+
+  const reactivarUsuarioDirectorio = async (usr) => {
+    if (!esCEO || !usr?.id) return;
+    if (
+      !window.confirm(
+        `¿Confirmas reactivar el acceso corporativo de ${usr.nombre} (${usr.email}) con rol ${usr.rol || 'TECNICO_CAMPO'}?`
+      )
+    ) {
+      return;
+    }
+
+    try {
+      const ahoraISO = new Date().toISOString();
+      const rolReactivado = usr.rol || 'TECNICO_CAMPO';
+
+      await updateDoc(doc(db, 'igc_usuarios', usr.id), {
+        aprobado: true,
+        estado: 'ACTIVO',
+        rol: rolReactivado,
+        fechaAprobacion: ahoraISO,
+        aprobadoPor: miEmailActual,
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+
+      await syncUserToInternalDirectory(usr.uid || usr.id, {
+        ...usr,
+        aprobado: true,
+        estado: 'ACTIVO',
+        rol: rolReactivado,
+        updatedAt: ahoraISO
+      });
+
+      await registrarAuditoriaBorrado({
+        modulo: 'Directorio de Usuarios (CEO)',
+        tipoRegistro: 'Usuario Reactivado',
+        codigo: usr.cedula || rolReactivado,
+        nombre: usr.nombre || usr.email,
+        detalle: `Acceso reactivado para ${usr.email} con rol ${rolReactivado}`,
+        usuario: usuarioActivo
+      });
+
+      await cargarUsuariosYSolicitudes();
+      mostrarMensaje(`Acceso reactivado para ${usr.nombre}.`);
+    } catch (error) {
+      console.error('Error reactivando usuario:', error);
+      alert('No fue posible reactivar el usuario en Firestore.');
     }
   };
 
@@ -1159,28 +1550,43 @@ export default function App() {
       return;
     }
 
+    const emailLimpio = nuevoUsuarioCEO.email.trim().toLowerCase();
+    const rolFinal = CEO_MASTER_EMAILS.includes(emailLimpio) ? 'CEO' : nuevoUsuarioCEO.rol;
+
+    if (rolFinal === 'CEO' && !CEO_MASTER_EMAILS.includes(emailLimpio)) {
+      const confirmarCEO = window.confirm(
+        `⚠️ PRIVILEGIO MÁXIMO (CEO): ¿Confirmas crear a ${nuevoUsuarioCEO.nombre.trim()} (${emailLimpio}) con rol CEO?`
+      );
+      if (!confirmarCEO) return;
+    }
+
     setCreandoUsuarioDirecto(true);
+    let secondaryApp = null;
+    let secondaryInicializadaAqui = false;
+    let uidCreadoEnAuth = null;
 
     try {
-      const secondaryAppName = 'igcSecondaryAdminCreator';
+      const secondaryAppName = 'igcSecondaryAdminCreator_' + Date.now();
       const existingSecondary = getApps().find((a) => a.name === secondaryAppName);
-      const secondaryApp =
-        existingSecondary || initializeApp(auth.app.options, secondaryAppName);
+      if (existingSecondary) {
+        secondaryApp = existingSecondary;
+      } else {
+        secondaryApp = initializeApp(auth.app.options, secondaryAppName);
+        secondaryInicializadaAqui = true;
+      }
       const secondaryAuth = getAuth(secondaryApp);
 
-      const emailLimpio = nuevoUsuarioCEO.email.trim().toLowerCase();
       const credNuevo = await createUserWithEmailAndPassword(
         secondaryAuth,
         emailLimpio,
         nuevoUsuarioCEO.passwordTemporal
       );
-      const nuevoUid = credNuevo.user.uid;
+      uidCreadoEnAuth = credNuevo.user.uid;
       await signOut(secondaryAuth);
 
       const ahoraISO = new Date().toISOString();
-      // Se guarda en Firestore SIN contraseña en texto plano
       const fichaFirestore = {
-        uid: nuevoUid,
+        uid: uidCreadoEnAuth,
         nombre: nuevoUsuarioCEO.nombre.trim(),
         cedula: nuevoUsuarioCEO.cedula.trim().toUpperCase(),
         fechaNacimiento: nuevoUsuarioCEO.fechaNacimiento,
@@ -1191,7 +1597,7 @@ export default function App() {
         emailCorporativo: emailLimpio,
         cargo: nuevoUsuarioCEO.cargo.trim(),
         especialidad: nuevoUsuarioCEO.especialidad,
-        rol: CEO_MASTER_EMAILS.includes(emailLimpio) ? 'CEO' : nuevoUsuarioCEO.rol,
+        rol: rolFinal,
         aprobado: true,
         estado: 'ACTIVO',
         sedeAsignada: nuevoUsuarioCEO.sedeAsignada || 'TODAS',
@@ -1201,7 +1607,27 @@ export default function App() {
         updatedAt: ahoraISO
       };
 
-      await setDoc(doc(db, 'igc_usuarios', nuevoUid), fichaFirestore);
+      try {
+        await setDoc(doc(db, 'igc_usuarios', uidCreadoEnAuth), fichaFirestore);
+      } catch (errSetDoc) {
+        console.error('Cuenta creada en Auth pero falló perfil Firestore:', errSetDoc);
+        alert(
+          `ATENCIÓN: La cuenta se creó en Firebase Authentication (Correo: ${emailLimpio} | UID: ${uidCreadoEnAuth}), pero falló el guardado del perfil en Firestore (${errSetDoc?.code || errSetDoc?.message || 'error'}). Cuando el usuario inicie sesión aparecerá en Solicitudes para aprobarlo con su UID real.`
+        );
+        return;
+      }
+
+      await syncUserToInternalDirectory(uidCreadoEnAuth, fichaFirestore).catch(() => {});
+
+      await registrarAuditoriaBorrado({
+        modulo: 'Control de Usuarios (CEO)',
+        tipoRegistro: 'Alta Directa Firebase Auth',
+        codigo: fichaFirestore.cedula || rolFinal,
+        nombre: fichaFirestore.nombre,
+        detalle: `Usuario creado directamente (${emailLimpio}, UID: ${uidCreadoEnAuth}) con rol ${rolFinal}`,
+        usuario: usuarioActivo
+      });
+
       await cargarUsuariosYSolicitudes();
 
       setNuevoUsuarioCEO({
@@ -1228,10 +1654,13 @@ export default function App() {
       console.error('Error creando usuario en Firebase Auth:', error);
       alert(
         error?.code === 'auth/email-already-in-use'
-          ? 'Ese correo ya existe en Firebase Authentication. Aprueba su perfil en Solicitudes o Directorio.'
+          ? 'Ese correo ya existe en Firebase Authentication. Aprueba o reactiva su perfil en Solicitudes / Suspendidos.'
           : 'Error creando usuario en Firebase Authentication: ' + (error?.message || error)
       );
     } finally {
+      if (secondaryInicializadaAqui && secondaryApp) {
+        await deleteApp(secondaryApp).catch(() => {});
+      }
       setCreandoUsuarioDirecto(false);
     }
   };
@@ -1253,10 +1682,19 @@ export default function App() {
     }
 
     try {
+      const ahoraISO = new Date().toISOString();
       await updateDoc(doc(db, 'igc_usuarios', usr.id), {
         aprobado: false,
         estado: 'SUSPENDIDO',
-        updatedAt: new Date().toISOString()
+        updatedAt: ahoraISO,
+        password: deleteField()
+      });
+
+      await syncUserToInternalDirectory(usr.uid || usr.id, {
+        ...usr,
+        aprobado: false,
+        estado: 'SUSPENDIDO',
+        updatedAt: ahoraISO
       });
 
       await registrarAuditoriaBorrado({
@@ -1272,11 +1710,12 @@ export default function App() {
       mostrarMensaje(`Acceso revocado para ${usr.nombre} y registrado en Bitácora Forense.`);
     } catch (error) {
       console.error('Error revocando usuario:', error);
+      alert('No fue posible revocar el acceso del usuario en Firestore.');
     }
   };
 
   // ============================================================================
-  // RESPALDO MAESTRO JSON (EXCLUSIVO DENTRO DEL PANEL CEO)
+  // RESPALDO DE USUARIOS Y AUDITORÍA JSON (EXCLUSIVO DENTRO DEL PANEL CEO)
   // ============================================================================
   const exportarBackupJSON = () => {
     if (!esCEO) return;
@@ -1288,7 +1727,8 @@ export default function App() {
           !k.startsWith('firebase:') &&
           !k.includes('password') &&
           !k.includes('session_user') &&
-          !k.includes('usuarios_registrados')
+          !k.includes('usuarios_registrados') &&
+          k !== 'igc_firma_ceo_base64'
         ) {
           snapshotSeguro[k] = v;
         }
@@ -1298,11 +1738,12 @@ export default function App() {
     }
 
     const backup = {
-      sistema: 'IGC INTEGRA CMMS-ERP v2.0 (Zero-Trust)',
+      sistema: 'IGC INTEGRA CMMS-ERP v2.0 (Usuarios y Auditoría CEO)',
       rif: 'J-507899632',
       fechaRespaldo: new Date().toISOString(),
       generadoPor: usuarioActivo?.email,
       usuariosAprobados: usuariosRegistrados,
+      usuariosSuspendidos,
       bitacoraAuditoria: bitacoraBorrados,
       cacheOperativoLocal: snapshotSeguro
     };
@@ -1311,13 +1752,14 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `RESPALDO_CEO_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `BACKUP_USUARIOS_AUDITORIA_IGC_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
-    mostrarMensaje('Respaldo Maestro JSON descargado por Presidencia (CEO).');
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    mostrarMensaje('Backup de Usuarios y Auditoría descargado por Presidencia (CEO).');
   };
 
   const cerrarSesion = async () => {
+    limpiarEstadoSensibleAlCerrarSesion();
     try {
       await signOut(auth);
     } catch (err) {
@@ -1325,11 +1767,12 @@ export default function App() {
     }
     setUsuarioActivo(null);
     setModalUsuariosAbierto(false);
+    setModalCatalogosAbierto(false);
     setChatAbierto(false);
   };
 
   // ============================================================================
-  // DEFINICIÓN RBAC DE MÓDULOS CORPORATIVOS
+  // DEFINICIÓN RBAC DE LOS 11 MÓDULOS DE ESCRITORIO (SIN MOD_9_MOVIL EN PC)
   // ============================================================================
   const MENU_MODULOS_COMPLETO = [
     {
@@ -1389,13 +1832,6 @@ export default function App() {
       visibleContadora: false
     },
     {
-      id: 'MOD_9_MOVIL',
-      titulo: '9. Terminal Móvil de Campo (PWA)',
-      icono: Smartphone,
-      soloFinanzas: false,
-      visibleContadora: false
-    },
-    {
       id: 'MOD_10_HELPDESK',
       titulo: '10. Mesa de Ayuda QR y SLA Cliente',
       icono: QrCode,
@@ -1419,11 +1855,20 @@ export default function App() {
   ];
 
   const MENU_MODULOS = MENU_MODULOS_COMPLETO.filter((m) => {
-    if (esCEO) return true;
-    if (usuarioActivo?.rol === 'CONTADORA_SENIAT') return m.visibleContadora;
-    if (usuarioActivo?.rol === 'ADMINISTRACION_FINANZAS') {
+    const rol = usuarioActivo?.rol;
+    if (esCEO || rol === 'DIRECTOR_OPERACIONES' || rol === 'COORDINADOR_SEDE') {
+      return true;
+    }
+    if (rol === 'CONTADORA_SENIAT') {
+      return m.visibleContadora;
+    }
+    if (rol === 'ADMINISTRACION_FINANZAS') {
       return m.visibleContadora || m.id === 'MOD_2_ZONAS' || m.id === 'MOD_8_RECURSOS';
     }
+    if (rol === 'AUDITOR_CLIENTE') {
+      return !m.soloFinanzas && m.id !== 'MOD_8_RECURSOS';
+    }
+    // ESPECIALISTA y TECNICO_CAMPO
     return !m.soloFinanzas;
   });
 
@@ -1572,11 +2017,10 @@ export default function App() {
   }
 
   // ============================================================================
-  // BLOQUEO ESTRICTO ZERO-TRUST MIENTRAS aprobado !== true (CERO LECTURAS FIRESTORE)
+  // BLOQUEO ESTRICTO ZERO-TRUST MIENTRAS !usuarioEstaAprobado (CERO LECTURAS FIRESTORE)
   // ============================================================================
-  if (usuarioActivo.aprobado !== true || usuarioActivo.estado === 'SUSPENDIDO') {
-    const fueSuspendido =
-      usuarioActivo.estado === 'SUSPENDIDO' || usuarioActivo.estado === 'RECHAZADO';
+  if (!usuarioEstaAprobado) {
+    const fueSuspendido = ESTADOS_NO_AUTORIZADOS.includes(usuarioActivo.estado);
 
     return (
       <div
@@ -1739,7 +2183,7 @@ export default function App() {
   // ============================================================================
   // PUERTA 2: APP MÓVIL NATIVA A PANTALLA COMPLETA (appmovil.igcintegra.com)
   // ============================================================================
-  if (vistaMovilPantallaCompleta) {
+  if (vistaMovilPantallaCompleta && !esAuditorCliente) {
     return (
       <div
         style={{
@@ -1766,7 +2210,11 @@ export default function App() {
               sedesDisponibles={sedesDisponibles}
               onCambiarSede={(nuevaSedeId) => {
                 setSedeActivaId(nuevaSedeId);
-                localStorage.setItem('igc_sede_activa_id', nuevaSedeId);
+                try {
+                  localStorage.setItem('igc_sede_activa_id', nuevaSedeId);
+                } catch {
+                  // Ignorar
+                }
               }}
               onIrAEscritorioERP={() => setVistaMovilPantallaCompleta(false)}
               onCerrarSesion={cerrarSesion}
@@ -2052,7 +2500,11 @@ export default function App() {
                 value={sedeActivaId}
                 onChange={(e) => {
                   setSedeActivaId(e.target.value);
-                  localStorage.setItem('igc_sede_activa_id', e.target.value);
+                  try {
+                    localStorage.setItem('igc_sede_activa_id', e.target.value);
+                  } catch {
+                    // Ignorar
+                  }
                 }}
                 style={{
                   border: 'none',
@@ -2077,7 +2529,7 @@ export default function App() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            {!esRolContable && (
+            {!esRolContable && !esAuditorCliente && (
               <button
                 onClick={() => setVistaMovilPantallaCompleta(true)}
                 style={{
@@ -2099,33 +2551,14 @@ export default function App() {
               </button>
             )}
 
-            <button
-              onClick={() => setChatAbierto(!chatAbierto)}
-              style={{
-                padding: '8px 14px',
-                backgroundColor: '#0284c7',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '8px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-            >
-              <MessageSquare size={15} /> Chat Interno ({conteoMensajesChat})
-            </button>
-
-            {(esCEO || ['DIRECTOR_OPERACIONES', 'COORDINADOR_SEDE'].includes(usuarioActivo?.rol)) && (
+            {!esAuditorCliente && (
               <button
-                onClick={() => setModalCatalogosAbierto(true)}
+                onClick={() => setChatAbierto(!chatAbierto)}
                 style={{
-                  padding: '8px 13px',
-                  backgroundColor: '#f8fafc',
-                  color: '#0f172a',
-                  border: '1px solid #cbd5e1',
+                  padding: '8px 14px',
+                  backgroundColor: '#0284c7',
+                  color: '#ffffff',
+                  border: 'none',
                   borderRadius: '8px',
                   fontSize: '12px',
                   fontWeight: '800',
@@ -2134,11 +2567,33 @@ export default function App() {
                   alignItems: 'center',
                   gap: '6px'
                 }}
-                title="Configuración Maestra de Catálogos Dinámicos"
               >
-                <Sliders size={15} color="#0284c7" /> Catálogos
+                <MessageSquare size={15} /> Chat Interno ({conteoMensajesChat})
               </button>
             )}
+
+            {!esAuditorCliente &&
+              (esCEO || ['DIRECTOR_OPERACIONES', 'COORDINADOR_SEDE'].includes(usuarioActivo?.rol)) && (
+                <button
+                  onClick={() => setModalCatalogosAbierto(true)}
+                  style={{
+                    padding: '8px 13px',
+                    backgroundColor: '#f8fafc',
+                    color: '#0f172a',
+                    border: '1px solid #cbd5e1',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                  title="Configuración Maestra de Catálogos Dinámicos"
+                >
+                  <Sliders size={15} color="#0284c7" /> Catálogos
+                </button>
+              )}
 
             {esCEO && (
               <button
@@ -2181,6 +2636,26 @@ export default function App() {
             )}
           </div>
         </header>
+
+        {avisoReconexionPerfil && (
+          <div
+            className="no-print"
+            style={{
+              backgroundColor: '#fffbeb',
+              borderBottom: '1px solid #fde68a',
+              color: '#92400e',
+              padding: '8px 24px',
+              fontSize: '12px',
+              fontWeight: '700',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px'
+            }}
+          >
+            <AlertTriangle size={15} />
+            {avisoReconexionPerfil}
+          </div>
+        )}
 
         {notificacionGlobal && (
           <div
@@ -2250,20 +2725,8 @@ export default function App() {
                   initialTab="fiscal"
                 />
               )}
-              {moduloActivo === 'MOD_8_RECURSOS' && (
+              {moduloActivo === 'MOD_8_RECURSOS' && !esAuditorCliente && (
                 <ResourcesPortal {...propsUniversalesModulo} />
-              )}
-              {moduloActivo === 'MOD_9_MOVIL' && (
-                <MobileFieldApp
-                  {...propsUniversalesModulo}
-                  sedesDisponibles={sedesDisponibles}
-                  onCambiarSede={(nuevaSedeId) => {
-                    setSedeActivaId(nuevaSedeId);
-                    localStorage.setItem('igc_sede_activa_id', nuevaSedeId);
-                  }}
-                  onIrAEscritorioERP={() => setVistaMovilPantallaCompleta(true)}
-                  onCerrarSesion={cerrarSesion}
-                />
               )}
               {moduloActivo === 'MOD_10_HELPDESK' && (
                 <HelpdeskPortal {...propsUniversalesModulo} />
@@ -2279,27 +2742,31 @@ export default function App() {
         </main>
       </div>
 
-      {/* CHAT CORPORATIVO UNIFICADO EN TIEMPO REAL CON FIRESTORE */}
-      <CorporateChat
-        usuarioActivo={usuarioActivo}
-        esCEO={esCEO}
-        sedeActivaId={sedeActivaId}
-        sedeActivaNombre={sedeObjetoActivo.nombre}
-        usuariosDirectorio={usuariosRegistrados}
-        modoEmbebido={false}
-        abierto={chatAbierto}
-        onCerrar={() => setChatAbierto(false)}
-        onMensajesChange={setConteoMensajesChat}
-      />
+      {/* CHAT CORPORATIVO UNIFICADO EN TIEMPO REAL CON FIRESTORE (OCULTO PARA AUDITOR_CLIENTE) */}
+      {!esAuditorCliente && (
+        <CorporateChat
+          usuarioActivo={usuarioActivo}
+          esCEO={esCEO}
+          sedeActivaId={sedeActivaId}
+          sedeActivaNombre={sedeObjetoActivo.nombre}
+          usuariosDirectorio={usuariosRegistrados}
+          modoEmbebido={false}
+          abierto={chatAbierto}
+          onCerrar={() => setChatAbierto(false)}
+          onMensajesChange={setConteoMensajesChat}
+        />
+      )}
+
+      {!esAuditorCliente && (
+        <CatalogManagerModal
+          abierto={modalCatalogosAbierto}
+          onCerrar={() => setModalCatalogosAbierto(false)}
+        />
+      )}
 
       {/* ========================================================================
-          MODAL EXCLUSIVO CEO: DIRECTORIO, SOLICITUDES, AUDITORÍA Y BACKUP JSON
+          MODAL EXCLUSIVO CEO: DIRECTORIO, SOLICITUDES, SUSPENDIDOS, AUDITORÍA Y BACKUP
          ======================================================================== */}
-      <CatalogManagerModal
-        abierto={modalCatalogosAbierto}
-        onCerrar={() => setModalCatalogosAbierto(false)}
-      />
-
       {modalUsuariosAbierto && esCEO && (
         <div
           className="no-print"
@@ -2319,7 +2786,7 @@ export default function App() {
               backgroundColor: '#ffffff',
               borderRadius: '16px',
               width: '100%',
-              maxWidth: '1220px',
+              maxWidth: '1240px',
               maxHeight: '90vh',
               display: 'flex',
               flexDirection: 'column',
@@ -2346,12 +2813,12 @@ export default function App() {
                     Centro de Control Presidencial Zero-Trust (Exclusivo CEO)
                   </h2>
                   <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#93c5fd' }}>
-                    Gestión RBAC en Firebase Auth, Firmas Autorizadas, Bitácora Inmutable y Respaldo Maestro
+                    Gestión RBAC en Firebase Auth, Directorio Interno sin PII, Firmas y Bitácora Inmutable
                   </p>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   onClick={exportarBackupJSON}
@@ -2369,7 +2836,7 @@ export default function App() {
                     gap: '6px'
                   }}
                 >
-                  <Download size={14} /> Backup JSON
+                  <Download size={14} /> Backup Usuarios/Auditoría
                 </button>
 
                 <button
@@ -2394,7 +2861,7 @@ export default function App() {
                 backgroundColor: '#f8fafc',
                 borderBottom: '1px solid #e2e8f0',
                 padding: '0 24px',
-                gap: '10px',
+                gap: '8px',
                 flexWrap: 'wrap'
               }}
             >
@@ -2412,6 +2879,14 @@ export default function App() {
               >
                 <ShieldAlert size={15} />
                 Aprobar Solicitudes ({(solicitudesPendientes || []).length})
+              </button>
+
+              <button
+                onClick={() => setTabUsuarios('SUSPENDIDOS')}
+                style={estiloTabModal(tabUsuarios === 'SUSPENDIDOS')}
+              >
+                <RotateCcw size={15} />
+                Suspendidos / Rechazados ({(usuariosSuspendidos || []).length})
               </button>
 
               <button
@@ -2436,215 +2911,259 @@ export default function App() {
 
             <div style={{ padding: '24px', overflowY: 'auto', flex: 1 }}>
               {tabUsuarios === 'DIRECTORIO' && (
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
-                    <thead>
-                      <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left' }}>
-                        <th style={thStyle}>Usuario / Cédula</th>
-                        <th style={thStyle}>Correo y Contacto</th>
-                        <th style={thStyle}>Cargo y Especialidad</th>
-                        <th style={thStyle}>Rol RBAC</th>
-                        <th style={thStyle}>Permiso y Firma Digital</th>
-                        <th style={thStyle}>Seguridad Firebase</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(usuariosRegistrados || []).map((u, idx) => {
-                        const esCuentaMaestraCEO = CEO_MASTER_EMAILS.includes(
-                          (u.email || '').toLowerCase()
-                        );
-                        const tienePermiso = esCuentaMaestraCEO || Boolean(u.permisoFirma);
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '10px',
+                      marginBottom: '12px',
+                      padding: '10px 14px',
+                      backgroundColor: '#f8fafc',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '10px'
+                    }}
+                  >
+                    <div style={{ fontSize: '12px', color: '#475569', fontWeight: '600' }}>
+                      El personal operativo consulta únicamente <strong>igc_directorio_interno</strong> (sin cédula, teléfono, dirección ni firma).
+                    </div>
+                    <button
+                      type="button"
+                      disabled={sincronizandoDirectorio}
+                      onClick={sincronizarDirectorioCompletoCEO}
+                      style={{
+                        padding: '7px 12px',
+                        backgroundColor: '#0f172a',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '8px',
+                        fontSize: '11.5px',
+                        fontWeight: '800',
+                        cursor: sincronizandoDirectorio ? 'not-allowed' : 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <RefreshCw size={13} />
+                      {sincronizandoDirectorio
+                        ? 'Sincronizando...'
+                        : 'Sincronizar Directorio'}
+                    </button>
+                  </div>
 
-                        return (
-                          <tr key={u.id || idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                            <td style={tdStyle}>
-                              <div style={{ fontWeight: '800', color: '#0f172a' }}>{u.nombre}</div>
-                              <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                CI: {u.cedula || 'No registrada'}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
-                              <div style={{ fontWeight: '700' }}>✉️ {u.email}</div>
-                              <div style={{ fontSize: '11px', color: '#0284c7' }}>
-                                📞 {u.telefono || 'Sin teléfono'}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
-                              <div style={{ fontWeight: '700' }}>{u.cargo || 'Personal IGC'}</div>
-                              <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                {u.especialidad || 'General'}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
-                              {esCuentaMaestraCEO ? (
-                                <span
-                                  style={{
-                                    backgroundColor: '#dbeafe',
-                                    color: '#1e40af',
-                                    padding: '4px 10px',
-                                    borderRadius: '999px',
-                                    fontWeight: '800',
-                                    fontSize: '11px'
-                                  }}
-                                >
-                                  CEO (Maestro)
-                                </span>
-                              ) : (
-                                <select
-                                  value={u.rol || 'TECNICO_CAMPO'}
-                                  onChange={(e) =>
-                                    cambiarRolUsuarioDirectorio(u, e.target.value)
-                                  }
-                                  style={{
-                                    padding: '5px 8px',
-                                    borderRadius: '6px',
-                                    border: '1px solid #cbd5e1',
-                                    fontSize: '11.5px',
-                                    fontWeight: '700'
-                                  }}
-                                >
-                                  {ROLES_SISTEMA.map((r) => (
-                                    <option key={r} value={r}>
-                                      {r}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                            </td>
-                            <td style={tdStyle}>
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '6px',
-                                  flexWrap: 'wrap'
-                                }}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => alternarPermisoFirmaUsuario(u)}
-                                  style={{
-                                    padding: '5px 10px',
-                                    borderRadius: '999px',
-                                    border: 'none',
-                                    backgroundColor: tienePermiso ? '#dcfce7' : '#f1f5f9',
-                                    color: tienePermiso ? '#166534' : '#64748b',
-                                    fontWeight: '800',
-                                    fontSize: '11px',
-                                    cursor: 'pointer'
-                                  }}
-                                >
-                                  {tienePermiso ? '✓ Autorizado' : 'Sin Permiso'}
-                                </button>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                      <thead>
+                        <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left' }}>
+                          <th style={thStyle}>Usuario / Cédula</th>
+                          <th style={thStyle}>Correo y Contacto</th>
+                          <th style={thStyle}>Cargo y Especialidad</th>
+                          <th style={thStyle}>Rol RBAC</th>
+                          <th style={thStyle}>Permiso y Firma Digital</th>
+                          <th style={thStyle}>Seguridad Firebase</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(usuariosRegistrados || []).map((u, idx) => {
+                          const esCuentaMaestraCEO = CEO_MASTER_EMAILS.includes(
+                            (u.email || '').toLowerCase()
+                          );
+                          const tienePermiso = esCuentaMaestraCEO || Boolean(u.permisoFirma);
 
-                                {tienePermiso && (
-                                  <label
+                          return (
+                            <tr key={u.id || idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                              <td style={tdStyle}>
+                                <div style={{ fontWeight: '800', color: '#0f172a' }}>{u.nombre}</div>
+                                <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                  CI: {u.cedula || 'No registrada'}
+                                </div>
+                              </td>
+                              <td style={tdStyle}>
+                                <div style={{ fontWeight: '700' }}>✉️ {u.email}</div>
+                                <div style={{ fontSize: '11px', color: '#0284c7' }}>
+                                  📞 {u.telefono || 'Sin teléfono'}
+                                </div>
+                              </td>
+                              <td style={tdStyle}>
+                                <div style={{ fontWeight: '700' }}>{u.cargo || 'Personal IGC'}</div>
+                                <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                  {u.especialidad || 'General'}
+                                </div>
+                              </td>
+                              <td style={tdStyle}>
+                                {esCuentaMaestraCEO ? (
+                                  <span
                                     style={{
-                                      padding: '5px 10px',
-                                      backgroundColor: '#0284c7',
-                                      color: '#ffffff',
-                                      borderRadius: '6px',
-                                      fontSize: '11px',
+                                      backgroundColor: '#dbeafe',
+                                      color: '#1e40af',
+                                      padding: '4px 10px',
+                                      borderRadius: '999px',
                                       fontWeight: '800',
-                                      cursor: 'pointer',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px'
+                                      fontSize: '11px'
                                     }}
                                   >
-                                    <PenTool size={12} /> Subir Firma
-                                    <input
-                                      type="file"
-                                      accept="image/*"
-                                      onChange={(e) => subirFirmaParaUsuario(u, e)}
-                                      style={{ display: 'none' }}
-                                    />
-                                  </label>
-                                )}
-
-                                {u.firmaImagenBase64 && (
-                                  <img
-                                    src={u.firmaImagenBase64}
-                                    alt="Firma"
+                                    CEO (Maestro)
+                                  </span>
+                                ) : (
+                                  <select
+                                    value={u.rol || 'TECNICO_CAMPO'}
+                                    onChange={(e) =>
+                                      cambiarRolUsuarioDirectorio(u, e.target.value)
+                                    }
                                     style={{
-                                      height: '26px',
+                                      padding: '5px 8px',
+                                      borderRadius: '6px',
                                       border: '1px solid #cbd5e1',
-                                      borderRadius: '4px',
-                                      backgroundColor: '#ffffff',
-                                      padding: '2px'
+                                      fontSize: '11.5px',
+                                      fontWeight: '700'
                                     }}
-                                  />
+                                  >
+                                    {ROLES_SISTEMA.map((r) => (
+                                      <option key={r} value={r}>
+                                        {r}
+                                      </option>
+                                    ))}
+                                  </select>
                                 )}
-                              </div>
-                            </td>
-                            <td style={tdStyle}>
-                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                                <button
-                                  type="button"
-                                  onClick={() => abrirModalFichaUsuario(u)}
+                              </td>
+                              <td style={tdStyle}>
+                                <div
                                   style={{
-                                    padding: '6px 10px',
-                                    backgroundColor: '#f1f5f9',
-                                    color: '#0f172a',
-                                    border: '1px solid #cbd5e1',
-                                    borderRadius: '6px',
-                                    cursor: 'pointer',
-                                    fontSize: '11px',
-                                    fontWeight: '800'
-                                  }}
-                                >
-                                  Editar Ficha
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => enviarCorreoRestablecerClaveCEO(u)}
-                                  style={{
-                                    padding: '6px 10px',
-                                    backgroundColor: '#f59e0b',
-                                    color: '#0f172a',
-                                    border: 'none',
-                                    borderRadius: '6px',
-                                    cursor: 'pointer',
-                                    fontSize: '11px',
-                                    fontWeight: '900',
                                     display: 'flex',
                                     alignItems: 'center',
-                                    gap: '4px'
+                                    gap: '6px',
+                                    flexWrap: 'wrap'
                                   }}
-                                  title="Enviar correo oficial de Firebase Auth para cambio seguro de clave"
                                 >
-                                  <Key size={13} /> Reset Clave
-                                </button>
-
-                                {!esCuentaMaestraCEO && (
                                   <button
                                     type="button"
-                                    onClick={() => eliminarUsuarioDirectorio(u)}
+                                    onClick={() => alternarPermisoFirmaUsuario(u)}
+                                    style={{
+                                      padding: '5px 10px',
+                                      borderRadius: '999px',
+                                      border: 'none',
+                                      backgroundColor: tienePermiso ? '#dcfce7' : '#f1f5f9',
+                                      color: tienePermiso ? '#166534' : '#64748b',
+                                      fontWeight: '800',
+                                      fontSize: '11px',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    {tienePermiso ? '✓ Autorizado' : 'Sin Permiso'}
+                                  </button>
+
+                                  {tienePermiso && (
+                                    <label
+                                      style={{
+                                        padding: '5px 10px',
+                                        backgroundColor: '#0284c7',
+                                        color: '#ffffff',
+                                        borderRadius: '6px',
+                                        fontSize: '11px',
+                                        fontWeight: '800',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px'
+                                      }}
+                                    >
+                                      <PenTool size={12} /> Subir Firma
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        onChange={(e) => subirFirmaParaUsuario(u, e)}
+                                        style={{ display: 'none' }}
+                                      />
+                                    </label>
+                                  )}
+
+                                  {u.firmaImagenBase64 && (
+                                    <img
+                                      src={u.firmaImagenBase64}
+                                      alt="Firma"
+                                      style={{
+                                        height: '26px',
+                                        border: '1px solid #cbd5e1',
+                                        borderRadius: '4px',
+                                        backgroundColor: '#ffffff',
+                                        padding: '2px'
+                                      }}
+                                    />
+                                  )}
+                                </div>
+                              </td>
+                              <td style={tdStyle}>
+                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirModalFichaUsuario(u)}
                                     style={{
                                       padding: '6px 10px',
-                                      backgroundColor: '#fef2f2',
-                                      color: '#dc2626',
-                                      border: '1px solid #fecaca',
+                                      backgroundColor: '#f1f5f9',
+                                      color: '#0f172a',
+                                      border: '1px solid #cbd5e1',
                                       borderRadius: '6px',
                                       cursor: 'pointer',
                                       fontSize: '11px',
-                                      fontWeight: '700',
+                                      fontWeight: '800'
+                                    }}
+                                  >
+                                    Editar Ficha
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => enviarCorreoRestablecerClaveCEO(u)}
+                                    style={{
+                                      padding: '6px 10px',
+                                      backgroundColor: '#f59e0b',
+                                      color: '#0f172a',
+                                      border: 'none',
+                                      borderRadius: '6px',
+                                      cursor: 'pointer',
+                                      fontSize: '11px',
+                                      fontWeight: '900',
                                       display: 'flex',
                                       alignItems: 'center',
                                       gap: '4px'
                                     }}
+                                    title="Enviar correo oficial de Firebase Auth para cambio seguro de clave"
                                   >
-                                    <Trash2 size={13} /> Revocar
+                                    <Key size={13} /> Reset Clave
                                   </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+
+                                  {!esCuentaMaestraCEO && (
+                                    <button
+                                      type="button"
+                                      onClick={() => eliminarUsuarioDirectorio(u)}
+                                      style={{
+                                        padding: '6px 10px',
+                                        backgroundColor: '#fef2f2',
+                                        color: '#dc2626',
+                                        border: '1px solid #fecaca',
+                                        borderRadius: '6px',
+                                        cursor: 'pointer',
+                                        fontSize: '11px',
+                                        fontWeight: '700',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '4px'
+                                      }}
+                                    >
+                                      <Trash2 size={13} /> Revocar
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
@@ -2787,6 +3306,87 @@ export default function App() {
                               <XCircle size={15} /> Rechazar
                             </button>
                           </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tabUsuarios === 'SUSPENDIDOS' && (
+                <div>
+                  <div
+                    style={{
+                      backgroundColor: '#fef2f2',
+                      border: '1px solid #fecaca',
+                      borderRadius: '10px',
+                      padding: '10px 14px',
+                      marginBottom: '14px',
+                      fontSize: '12px',
+                      fontWeight: '800',
+                      color: '#991b1b'
+                    }}
+                  >
+                    Perfiles con estado SUSPENDIDO, INACTIVO o RECHAZADO (bloqueados en firestore.rules y separados de las solicitudes nuevas).
+                  </div>
+
+                  {usuariosSuspendidos.length === 0 ? (
+                    <div
+                      style={{
+                        textAlign: 'center',
+                        padding: '40px',
+                        backgroundColor: '#f8fafc',
+                        borderRadius: '12px',
+                        color: '#64748b'
+                      }}
+                    >
+                      No existen usuarios suspendidos ni rechazados actualmente.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: '12px' }}>
+                      {usuariosSuspendidos.map((u) => (
+                        <div
+                          key={u.id || u.email}
+                          style={{
+                            border: '1px solid #fecaca',
+                            borderRadius: '12px',
+                            padding: '14px 16px',
+                            backgroundColor: '#fff5f5',
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '14px'
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontSize: '14px', fontWeight: '800', color: '#0f172a' }}>
+                              {u.nombre} ({u.email})
+                            </div>
+                            <div style={{ fontSize: '12px', color: '#991b1b', fontWeight: '700', marginTop: '2px' }}>
+                              Estado: {u.estado} • Rol registrado: {u.rol || 'TECNICO_CAMPO'} • CI: {u.cedula || 'N/A'}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => reactivarUsuarioDirectorio(u)}
+                            style={{
+                              padding: '9px 14px',
+                              backgroundColor: '#059669',
+                              color: '#ffffff',
+                              border: 'none',
+                              borderRadius: '8px',
+                              fontWeight: '800',
+                              fontSize: '12px',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px'
+                            }}
+                          >
+                            <RotateCcw size={14} /> Reactivar Acceso
+                          </button>
                         </div>
                       ))}
                     </div>
@@ -3016,7 +3616,7 @@ export default function App() {
                 </form>
               )}
 
-              {/* PESTAÑA 4: BITÁCORA INMUTABLE DE AUDITORÍA (SOLO LECTURA CEO) */}
+              {/* PESTAÑA 5: BITÁCORA INMUTABLE DE AUDITORÍA (SOLO LECTURA CEO) */}
               {tabUsuarios === 'AUDITORIA_BORRADOS' && (
                 <div>
                   <div
@@ -3073,7 +3673,7 @@ export default function App() {
                         color: '#64748b'
                       }}
                     >
-                      Aún no se han registrado eliminaciones en la bitácora de auditoría.
+                      Aún no se han registrado eventos en la bitácora de auditoría.
                     </div>
                   ) : (
                     <div style={{ overflowX: 'auto' }}>

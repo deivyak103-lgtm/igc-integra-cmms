@@ -5,8 +5,6 @@ import * as XLSX from 'xlsx';
 import {
   getTreasuryData,
   saveTreasuryData,
-  resetTreasuryToZero,
-  resetAllFinancialAndKardexToZero,
   ejecutarMovimientoEnTesoreria,
   revertirMovimientoTesoreria,
   getBudgets,
@@ -624,35 +622,6 @@ export default function ExecutiveDashboard({
     });
 
     mostrarAlerta(`🗑️ Movimiento eliminado y saldo revertido en "${mov.cuentaNombre}".`);
-  };
-
-  // Reiniciar Tesorería, Ingresos ($4,850), CxC, CxP ($480), Costos y Kardex ($1,518) a $0.00 en 1 clic
-  const manejarReinicioTesoreriaACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas reiniciar TODAS las Finanzas (Ingresos, CxC, CxP, Gastos, Kardex y todos los saldos de Tesorería) a $0.00 absoluto?'
-      )
-    ) {
-      return;
-    }
-
-    const limpio = await resetAllFinancialAndKardexToZero();
-    setTesoreria(limpio);
-    setPresupuestos([]);
-    setTransacciones([]);
-    setInventarioKardex({ items: [], totalItemsCount: 0, valorTotalAlmacenUSD: 0 });
-    setNuevoSaldoCajaUSD(0);
-
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 1 - Finanzas y Tesorería Multi-Caja',
-      tipoRegistro: 'Reinicio General Financiero a Cero',
-      codigo: 'RESET-FINANZAS-TOTAL',
-      nombre: 'Ingresos, CxC, CxP, Kardex, Cajas, Custodias y Bancos',
-      detalle: 'Se reiniciaron todos los indicadores financieros, Kardex y saldos de tesorería a 0.00'
-    });
-
-    await cargarTodoElTablero();
-    mostrarAlerta('✅ Todas las tarjetas financieras, Kardex y saldos de Tesorería quedaron en $0.00.');
   };
 
   // Eliminar un Presupuesto / Ingreso (como los $4,850.00) desde el Modal de Auditoría Drill-Down
@@ -1517,28 +1486,6 @@ export default function ExecutiveDashboard({
           >
             <FileSpreadsheet size={15} /> Exportar Tesorería (.xlsx)
           </button>
-
-          {esCEO && (
-            <button
-              onClick={manejarReinicioTesoreriaACero}
-              style={{
-                padding: '10px 12px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="Reiniciar todos los saldos, ingresos, CxP, Kardex y tesorería a 0.00"
-            >
-              <Trash2 size={14} /> Tesorería y Finanzas a 0
-            </button>
-          )}
 
           <button
             onClick={cargarTodoElTablero}
