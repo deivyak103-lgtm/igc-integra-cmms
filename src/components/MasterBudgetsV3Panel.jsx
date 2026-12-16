@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import {
   Plus,
@@ -75,7 +75,8 @@ export default function MasterBudgetsV3Panel({
   const [movimientos, setMovimientos] = useState([]);
   const [sedesClientes, setSedesClientes] = useState([]);
   const [catalogos, setCatalogos] = useState(DEFAULT_CATALOGS);
-  const [tasaBcv, setTasaBcv] = useState(45.5);
+  const [tasaBcv, setTasaBcv] = useState(null);
+  const [tasaLoadError, setTasaLoadError] = useState('');
 
   const [cargando, setCargando] = useState(true);
   const [alerta, setAlerta] = useState('');
@@ -112,7 +113,7 @@ export default function MasterBudgetsV3Panel({
     fecha: hoyISO(),
     cuentaId: '',
     montoOriginal: '',
-    tasaBcvAplicada: '45.50',
+    tasaBcvAplicada: '',
     tipoPago: 'ANTICIPO',
     categoria: '',
     concepto: '',
@@ -124,7 +125,7 @@ export default function MasterBudgetsV3Panel({
     fechaEmision: hoyISO(),
     numeroFactura: '',
     numeroControl: '',
-    tasaBcv: '45.50',
+    tasaBcv: '',
     baseImponibleUsd: '',
     ivaUsd: '',
     retencionIvaPct: '75',
@@ -144,12 +145,16 @@ export default function MasterBudgetsV3Panel({
   const cargarTodo = async () => {
     setCargando(true);
     setErrorMsg('');
+    setTasaLoadError('');
     try {
       const [pres, ctas, movs, tasa, zonas, cats] = await Promise.all([
         getMasterBudgetsV3(),
         getTreasuryAccountsV3(),
         getTreasuryMovementsV3(),
-        getTasaBcvActual(),
+        getTasaBcvActual().catch((err) => {
+          setTasaLoadError(err?.message || 'Error consultando tasa BCV');
+          return null;
+        }),
         getZones().catch(() => []),
         getMasterCatalogs().catch(() => null)
       ]);
@@ -312,7 +317,7 @@ export default function MasterBudgetsV3Panel({
       fecha: hoyISO(),
       cuentaId: defaultCta,
       montoOriginal: tipo === 'INGRESO' && p.saldoPendienteUsd > 0 ? String(p.saldoPendienteUsd) : '',
-      tasaBcvAplicada: String(tasaBcv),
+      tasaBcvAplicada: tasaBcv !== null ? String(tasaBcv) : '',
       tipoPago: p.cobradoTotalUsd > 0 ? 'ABONO' : 'ANTICIPO',
       categoria:
         tipo === 'INGRESO'
@@ -324,6 +329,7 @@ export default function MasterBudgetsV3Panel({
           : `Costo directo ${p.codigo} — ${p.clienteNombre}`,
       referencia: ''
     });
+    setErrorMsg('');
     setModalPago({ abierto: true, tipo, presupuesto: p });
   };
 
@@ -359,8 +365,9 @@ export default function MasterBudgetsV3Panel({
 
       // Si es un pago final y cubre el saldo pendiente, ofrecer o actualizar estado si esta en EMITIDO
       if (modalPago.tipo === 'INGRESO') {
+        const tasaUsada = Number(formPago.tasaBcvAplicada) || Number(tasaBcv) || 0;
         const eq = cta?.moneda === 'BS'
-          ? (Number(formPago.montoOriginal) || 0) / (Number(formPago.tasaBcvAplicada) || tasaBcv)
+          ? (tasaUsada > 0 ? (Number(formPago.montoOriginal) || 0) / tasaUsada : 0)
           : Number(formPago.montoOriginal) || 0;
         const nuevoCobrado = (Number(p.cobradoTotalUsd) || 0) + eq;
         let nuevoEstado = presTarget.estado;
@@ -394,7 +401,7 @@ export default function MasterBudgetsV3Panel({
       fechaEmision: hoyISO(),
       numeroFactura: '',
       numeroControl: '',
-      tasaBcv: String(tasaBcv),
+      tasaBcv: tasaBcv !== null ? String(tasaBcv) : '',
       baseImponibleUsd: String(base),
       ivaUsd: String(iva),
       retencionIvaPct: '75',
@@ -402,6 +409,7 @@ export default function MasterBudgetsV3Panel({
       igtfUsd: '0',
       observaciones: ''
     });
+    setErrorMsg('');
     setModalFactura({ abierto: true, presupuesto: p });
   };
 
@@ -546,6 +554,14 @@ export default function MasterBudgetsV3Panel({
       {errorMsg && (
         <div style={{ backgroundColor: '#fef2f2', border: '1px solid #f87171', color: '#991b1b', padding: '10px 14px', borderRadius: '10px', fontSize: '12.5px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }}>
           <AlertTriangle size={16} /> {errorMsg}
+        </div>
+      )}
+      {(tasaBcv === null || tasaLoadError) && (
+        <div style={{ backgroundColor: '#fffbeb', border: '1px solid #f59e0b', color: '#92400e', padding: '9px 14px', borderRadius: '10px', fontSize: '12px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <AlertTriangle size={15} />{' '}
+          {tasaLoadError
+            ? `Aviso: no se pudo obtener la tasa BCV (${tasaLoadError}). Ingresa la tasa BCV manualmente al registrar cobros en Bs o facturas SENIAT.`
+            : 'Aviso: no hay tasa BCV general configurada en Tesorería. Deberás indicar la tasa BCV del día al emitir facturas SENIAT o movimientos en Bs.'}
         </div>
       )}
 
@@ -1171,6 +1187,11 @@ export default function MasterBudgetsV3Panel({
             </div>
 
             <form onSubmit={manejarGuardarPagoOCosto} style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '11px' }}>
+              {errorMsg && (
+                <div style={{ backgroundColor: '#fef2f2', border: '1px solid #f87171', color: '#991b1b', padding: '8px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: '700' }}>
+                  {errorMsg}
+                </div>
+              )}
               <div style={{ backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '10px', fontSize: '12px' }}>
                 <strong>{modalPago.presupuesto.clienteNombre}</strong> • Total: <strong>{fmtUsd(modalPago.presupuesto.totalUsd)}</strong> • Cobrado: <strong style={{ color: '#059669' }}>{fmtUsd(modalPago.presupuesto.cobradoTotalUsd)}</strong> • Pendiente: <strong style={{ color: '#b45309' }}>{fmtUsd(modalPago.presupuesto.saldoPendienteUsd)}</strong>
               </div>
@@ -1272,14 +1293,19 @@ export default function MasterBudgetsV3Panel({
               </button>
             </div>
             <form onSubmit={manejarGuardarFactura} style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '11px' }}>
+              {errorMsg && (
+                <div style={{ backgroundColor: '#fef2f2', border: '1px solid #f87171', color: '#991b1b', padding: '8px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: '700' }}>
+                  {errorMsg}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
                 <div>
                   <label style={lbl}>N° Factura *</label>
                   <input type="text" required placeholder="000015" value={formFactura.numeroFactura} onChange={(e) => setFormFactura({ ...formFactura, numeroFactura: e.target.value })} style={{ ...inp, fontWeight: '800' }} />
                 </div>
                 <div>
-                  <label style={lbl}>N° Control</label>
-                  <input type="text" placeholder="00-000015" value={formFactura.numeroControl} onChange={(e) => setFormFactura({ ...formFactura, numeroControl: e.target.value })} style={inp} />
+                  <label style={lbl}>N° Control *</label>
+                  <input type="text" required placeholder="00-000015" value={formFactura.numeroControl} onChange={(e) => setFormFactura({ ...formFactura, numeroControl: e.target.value })} style={inp} />
                 </div>
                 <div>
                   <label style={lbl}>Fecha Factura *</label>

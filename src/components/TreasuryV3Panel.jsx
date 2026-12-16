@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import {
   Wallet,
@@ -59,8 +59,9 @@ export default function TreasuryV3Panel({
   const [cuentas, setCuentas] = useState([]);
   const [movimientos, setMovimientos] = useState([]);
   const [presupuestos, setPresupuestos] = useState([]);
-  const [tasaBcv, setTasaBcv] = useState(45.5);
-  const [tasaInput, setTasaInput] = useState('45.50');
+  const [tasaBcv, setTasaBcv] = useState(null);
+  const [tasaInput, setTasaInput] = useState('');
+  const [tasaLoadError, setTasaLoadError] = useState('');
   const [catalogos, setCatalogos] = useState(DEFAULT_CATALOGS);
   const [cargando, setCargando] = useState(true);
   const [alerta, setAlerta] = useState('');
@@ -81,7 +82,7 @@ export default function TreasuryV3Panel({
     cuentaDestinoId: '',
     montoOriginal: '',
     montoDestino: '',
-    tasaBcvAplicada: '45.50',
+    tasaBcvAplicada: '',
     categoria: '',
     concepto: '',
     referencia: '',
@@ -110,19 +111,23 @@ export default function TreasuryV3Panel({
   const cargarTodo = async () => {
     setCargando(true);
     setErrorMsg('');
+    setTasaLoadError('');
     try {
       const [ctas, movs, pres, tasa, cats] = await Promise.all([
         getTreasuryAccountsV3(),
         getTreasuryMovementsV3(),
         getMasterBudgetsV3(),
-        getTasaBcvActual(),
+        getTasaBcvActual().catch((err) => {
+          setTasaLoadError(err?.message || 'Error consultando tasa BCV');
+          return null;
+        }),
         getMasterCatalogs()
       ]);
       setCuentas(ctas);
       setMovimientos(movs);
       setPresupuestos(pres);
       setTasaBcv(tasa);
-      setTasaInput(String(tasa));
+      setTasaInput(tasa !== null && Number.isFinite(Number(tasa)) ? String(tasa) : '');
       if (cats?.listas) setCatalogos(cats.listas);
     } catch (err) {
       setErrorMsg(err?.message || 'Error cargando Tesorería Multi-Caja desde Firestore.');
@@ -189,7 +194,7 @@ export default function TreasuryV3Panel({
       cuentaDestinoId: otraCta,
       montoOriginal: '',
       montoDestino: '',
-      tasaBcvAplicada: String(tasaBcv),
+      tasaBcvAplicada: tasaBcv !== null ? String(tasaBcv) : '',
       categoria: catDefault,
       concepto: tipo === 'SALDO_INICIAL' ? 'Carga de saldo actual real de caja/cuenta' : '',
       referencia: '',
@@ -203,8 +208,11 @@ export default function TreasuryV3Panel({
 
   const guardarTasaBcv = async () => {
     try {
-      const nueva = await saveTasaBcvActual(tasaInput);
+      const nueva = await saveTasaBcvActual(tasaInput, usuarioActivo);
       setTasaBcv(nueva);
+      setTasaInput(String(nueva));
+      setTasaLoadError('');
+      window.dispatchEvent(new CustomEvent('igc-treasury-v3-updated'));
       notificar(`Tasa BCV actualizada a ${nueva.toFixed(2)} Bs/USD (asientos históricos preservados).`);
     } catch (err) {
       setErrorMsg(err?.message || 'Error guardando tasa BCV.');
@@ -293,22 +301,15 @@ export default function TreasuryV3Panel({
 
   const manejarRevertirMovimiento = async (mov) => {
     const motivo = window.prompt(
-      `¿Confirmas anular/revertir el asiento "${mov.concepto}"?\nEscribe el motivo (quedará registrado en auditoría):`,
-      'Corrección de registro'
+      `¿Confirmas anular/revertir el asiento "${mov.concepto}"?\nEscribe el motivo obligatorio (mínimo 10 caracteres, quedará registrado en auditoría):`,
+      ''
     );
     if (motivo === null) return;
     try {
-      await annulTreasuryMovementV3(mov.id, usuarioActivo, motivo);
-      if (typeof registrarAuditoriaBorrado === 'function') {
-        await registrarAuditoriaBorrado({
-          modulo: 'Módulo 1 — Tesorería Multi-Caja v3',
-          tipoRegistro: `Reversión de ${mov.tipo}`,
-          codigo: mov.id,
-          nombre: mov.concepto,
-          detalle: `Monto: ${mov.moneda} ${mov.montoOriginal} (Eq. ${fmtUsd(mov.equivalenteUsd)}) | Motivo: ${motivo}`,
-          usuario: usuarioActivo
-        });
+      if (motivo.trim().length < 10) {
+        throw new Error('El motivo de anulación es obligatorio y debe tener al menos 10 caracteres.');
       }
+      await annulTreasuryMovementV3(mov.id, usuarioActivo, motivo);
       await cargarTodo();
       window.dispatchEvent(new CustomEvent('igc-treasury-v3-updated'));
       notificar('Asiento revertido y documentado en bitácora.');
@@ -328,7 +329,7 @@ export default function TreasuryV3Panel({
       Egresos: c.egresos,
       Saldo_Actual: c.saldoActual,
       Equivalente_USD_Hoy: c.equivalenteUsd,
-      Tasa_BCV_Ref: snapshot.tasaBcvActual
+      Tasa_BCV_Ref: snapshot.tasaBcvActual ?? 'SIN_CONFIGURAR'
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(hojaCuentas), 'Saldos_Cuentas');
 
@@ -492,7 +493,7 @@ export default function TreasuryV3Panel({
                         {f(c.saldoActual)}
                       </td>
                       <td style={{ ...tdStyle, fontWeight: '800', color: '#0369a1' }}>
-                        {fmtUsd(c.equivalenteUsd)}
+                        {esBs && !snapshot.tasaBcvValida ? 'Sin tasa BCV' : fmtUsd(c.equivalenteUsd)}
                       </td>
                       <td style={tdStyle}>
                         <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
@@ -575,6 +576,7 @@ export default function TreasuryV3Panel({
             <input
               type="number"
               step="0.01"
+              placeholder="Sin fijar"
               value={tasaInput}
               onChange={(e) => setTasaInput(e.target.value)}
               style={{
@@ -667,6 +669,14 @@ export default function TreasuryV3Panel({
           <AlertTriangle size={16} /> {errorMsg}
         </div>
       )}
+      {(tasaBcv === null || !snapshot.tasaBcvValida || tasaLoadError) && (
+        <div style={{ backgroundColor: '#fffbeb', border: '1px solid #f59e0b', color: '#92400e', padding: '10px 14px', borderRadius: '10px', fontSize: '12.5px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <AlertTriangle size={16} />{' '}
+          {tasaLoadError
+            ? `No se pudo cargar la tasa BCV (${tasaLoadError}). Ingresa y fija una tasa BCV vigente para valorizar saldos en Bs.`
+            : 'Tasa BCV no configurada: ingresa y fija la tasa BCV vigente en la cabecera para valorizar cuentas en Bs.'}
+        </div>
+      )}
 
       {/* KPIs FINANCIEROS REALES (SIN DUPLICAR CUSTODIA CON CAJA) */}
       <div
@@ -680,7 +690,14 @@ export default function TreasuryV3Panel({
           <div style={kpiTitle}>Liquidez Total Real Consolidada</div>
           <div style={{ ...kpiVal, color: '#065f46' }}>{fmtUsd(snapshot.liquidezTotalUsd)}</div>
           <div style={kpiSub}>
-            Caja USD {fmtUsd(snapshot.totalesGrupo.cajaUsd)} • Custodia {fmtUsd(snapshot.totalesGrupo.custodiaUsd)} • Bs eq. {fmtUsd(snapshot.totalesGrupo.cajaBsUsd + snapshot.totalesGrupo.bancosBsUsd)}
+            Caja USD {fmtUsd(snapshot.totalesGrupo.cajaUsd)} • Custodia {fmtUsd(snapshot.totalesGrupo.custodiaUsd)} • Bs eq.{' '}
+            {snapshot.tasaBcvValida
+              ? fmtUsd(snapshot.totalesGrupo.cajaBsUsd + snapshot.totalesGrupo.bancosBsUsd)
+              : 'Pendiente tasa BCV'}
+            {snapshot.variacionCambiariaNoRealizadaUsd !== null &&
+            snapshot.variacionCambiariaNoRealizadaUsd !== undefined
+              ? ` • Var. camb.: ${fmtUsd(snapshot.variacionCambiariaNoRealizadaUsd)}`
+              : ''}
           </div>
         </div>
 
@@ -1053,6 +1070,11 @@ export default function TreasuryV3Panel({
             </div>
 
             <form onSubmit={manejarGuardarMovimiento} style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {errorMsg && (
+                <div style={{ backgroundColor: '#fef2f2', border: '1px solid #f87171', color: '#991b1b', padding: '8px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: '700' }}>
+                  {errorMsg}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
                   <label style={labelStyle}>Fecha de Operación *</label>

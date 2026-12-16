@@ -1272,19 +1272,100 @@ export default function SalesCatalogPortal({
     );
   };
 
+  const extractExcelCellValue = (val) => {
+    if (val === null || val === undefined) return '';
+    if (val instanceof Date) {
+      return Number.isNaN(val.getTime()) ? '' : val.toISOString().slice(0, 10);
+    }
+    if (typeof val === 'object') {
+      if (Array.isArray(val.richText)) {
+        return val.richText.map((part) => part?.text ?? '').join('');
+      }
+      if ('formula' in val || 'sharedFormula' in val) {
+        return extractExcelCellValue(val.result);
+      }
+      if ('text' in val && val.text !== undefined) {
+        return typeof val.text === 'object'
+          ? extractExcelCellValue(val.text)
+          : String(val.text);
+      }
+      if ('error' in val) return '';
+      return String(val);
+    }
+    return val;
+  };
+
   const importarSabanaDesdeExcel = (e) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl?.files?.[0];
     if (!file) return;
 
+    const nombreArchivo = String(file.name || '').trim().toLowerCase();
+    if (nombreArchivo.endsWith('.xls') && !nombreArchivo.endsWith('.xlsx')) {
+      alert(
+        'Por seguridad no se admite el formato antiguo .xls. Abre el archivo en Excel, guárdalo como .xlsx e inténtalo nuevamente.'
+      );
+      inputEl.value = '';
+      return;
+    }
+
+    const MAX_EXCEL_SIZE_BYTES = 10 * 1024 * 1024;
+    if (file.size > MAX_EXCEL_SIZE_BYTES) {
+      alert('El archivo supera el tamaño máximo permitido de 10 MB.');
+      inputEl.value = '';
+      return;
+    }
+
     const reader = new FileReader();
+    reader.onerror = () => {
+      alert('No se pudo leer el archivo seleccionado.');
+      inputEl.value = '';
+    };
     reader.onload = async (ev) => {
       try {
-        const data = new Uint8Array(ev.target.result);
-        const workbook = XLSX.read(data, { type: 'array' });
-        const primeraHoja = workbook.SheetNames[0];
-        const filasJSON = XLSX.utils.sheet_to_json(workbook.Sheets[primeraHoja]);
+        const excelMod = await import('exceljs');
+        const ExcelJS = excelMod.default || excelMod;
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(ev.target.result);
 
-        if (!Array.isArray(filasJSON) || filasJSON.length === 0) {
+        const primeraHoja = workbook.worksheets[0];
+        if (!primeraHoja || primeraHoja.rowCount < 2) {
+          alert('El archivo Excel está vacío o no contiene filas válidas.');
+          return;
+        }
+
+        const encabezados = {};
+        primeraHoja.getRow(1).eachCell({ includeEmpty: false }, (cell, colNumber) => {
+          const headerTxt = String(extractExcelCellValue(cell.value) ?? '').trim();
+          if (headerTxt) {
+            encabezados[colNumber] = headerTxt;
+          }
+        });
+
+        const columnasIndices = Object.keys(encabezados).map(Number);
+        const filasJSON = [];
+
+        for (let rowIdx = 2; rowIdx <= primeraHoja.rowCount; rowIdx += 1) {
+          const row = primeraHoja.getRow(rowIdx);
+          if (!row || !row.hasValues) continue;
+          const objFila = {};
+          let tieneDatos = false;
+
+          for (const colIdx of columnasIndices) {
+            const rawVal = row.getCell(colIdx).value;
+            if (rawVal === null || rawVal === undefined) continue;
+            const valLimpio = extractExcelCellValue(rawVal);
+            if (typeof valLimpio === 'string' && valLimpio.trim() === '') continue;
+            objFila[encabezados[colIdx]] = valLimpio;
+            tieneDatos = true;
+          }
+
+          if (tieneDatos) {
+            filasJSON.push(objFila);
+          }
+        }
+
+        if (filasJSON.length === 0) {
           alert('El archivo Excel está vacío o no contiene filas válidas.');
           return;
         }
@@ -1353,6 +1434,8 @@ export default function SalesCatalogPortal({
       } catch (err) {
         console.error('Error importando sábana Excel:', err);
         alert('Error al leer el archivo Excel. Verifica que sea un archivo .xlsx válido.');
+      } finally {
+        inputEl.value = '';
       }
     };
     reader.readAsArrayBuffer(file);
