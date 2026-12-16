@@ -99,6 +99,9 @@ const EngineeringCalculators = React.lazy(() =>
 const SalesCatalogPortal = React.lazy(() =>
   import('./pages/finance/SalesCatalogPortal')
 );
+const PublicStorefront = React.lazy(() =>
+  import('./features/catalog/PublicStorefront')
+);
 
 export default function App() {
   // ============================================================================
@@ -902,7 +905,7 @@ export default function App() {
                   </div>
                 }
               >
-                <SalesCatalogPortal modoVistaPublicaInicial={true} />
+                <PublicStorefront />
               </Suspense>
             </ModuleErrorBoundary>
           </div>
