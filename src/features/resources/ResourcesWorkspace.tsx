@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -78,11 +78,16 @@ import {
 } from './resourcesViewModel';
 
 export interface ResourcesWorkspaceProps {
-  sedeActiva?: string | null;
+  sedeActivaId?: string | null;
+  sedeActivaNombre?: string | null;
+  selectedZoneId?: string | null;
+  sedeActiva?: string | { id?: string; nombre?: string } | null;
   sedesGlobales?: Array<Record<string, unknown>>;
   usuarioActivo?: ResourcesUserSessionLike | null;
   esCEO?: boolean;
 }
+
+const EMPTY_RESOURCES_ZONES: Array<Record<string, unknown>> = [];
 
 function sanitizeResourcesTab(raw: string | null): ResourcesTabKey {
   if (raw === 'proveedores' || raw === 'rrhh' || raw === 'kardex') return raw;
@@ -90,10 +95,12 @@ function sanitizeResourcesTab(raw: string | null): ResourcesTabKey {
 }
 
 export function ResourcesWorkspace({
-  sedesGlobales = [],
+  sedesGlobales = EMPTY_RESOURCES_ZONES,
   usuarioActivo = null,
   esCEO = false
 }: ResourcesWorkspaceProps) {
+  const sedesGlobalesRef = useRef(sedesGlobales);
+  sedesGlobalesRef.current = sedesGlobales;
   const [activeTab, setActiveTab] = useUrlState<ResourcesTabKey>('rtab', 'kardex', {
     sanitize: sanitizeResourcesTab
   });
@@ -185,7 +192,7 @@ export function ResourcesWorkspace({
       }
 
       try {
-        const bundle = await fetchResourcesWorkspaceBundle(sedesGlobales);
+        const bundle = await fetchResourcesWorkspaceBundle(sedesGlobalesRef.current);
         setKardexRaw(bundle.kardexRaw);
         setSuppliersRaw(bundle.suppliersRaw);
         setStaffRaw(bundle.staffRaw);
@@ -207,7 +214,7 @@ export function ResourcesWorkspace({
         setRefreshing(false);
       }
     },
-    [sedesGlobales]
+    []
   );
 
   useEffect(() => {

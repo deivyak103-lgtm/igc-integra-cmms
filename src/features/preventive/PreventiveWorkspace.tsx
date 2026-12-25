@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -61,11 +61,16 @@ import {
 } from './preventiveViewModel';
 
 export interface PreventiveWorkspaceProps {
-  sedeActiva?: string | null;
+  sedeActivaId?: string | null;
+  sedeActivaNombre?: string | null;
+  selectedZoneId?: string | null;
+  sedeActiva?: string | { id?: string; nombre?: string } | null;
   sedesGlobales?: RawZoneDocument[];
   usuarioActivo?: PreventiveUserSessionLike | null;
   esCEO?: boolean;
 }
+
+const EMPTY_PREVENTIVE_ZONES: RawZoneDocument[] = [];
 
 type PreventiveViewMode = 'schedule' | 'table';
 
@@ -96,11 +101,26 @@ function sanitizePreventiveView(raw: string | null): PreventiveViewMode {
 }
 
 export function PreventiveWorkspace({
+  sedeActivaId,
+  sedeActivaNombre,
+  selectedZoneId,
   sedeActiva = 'TODAS',
-  sedesGlobales = [],
+  sedesGlobales = EMPTY_PREVENTIVE_ZONES,
   usuarioActivo = null,
   esCEO = false
 }: PreventiveWorkspaceProps) {
+  const resolvedActiveSedeId = useMemo(() => {
+    const raw =
+      sedeActivaId ??
+      selectedZoneId ??
+      (typeof sedeActiva === 'string' ? sedeActiva : sedeActiva?.id) ??
+      'TODAS';
+    const clean = String(raw || '').trim();
+    return clean || 'TODAS';
+  }, [sedeActiva, sedeActivaId, selectedZoneId]);
+
+  const sedesGlobalesRef = useRef(sedesGlobales);
+  sedesGlobalesRef.current = sedesGlobales;
   const [viewMode, setViewMode] = useUrlState<PreventiveViewMode>('pview', 'schedule', {
     sanitize: sanitizePreventiveView
   });
@@ -155,7 +175,7 @@ export function PreventiveWorkspace({
       }
 
       try {
-        const bundle = await fetchPreventiveWorkspaceBundle(sedesGlobales);
+        const bundle = await fetchPreventiveWorkspaceBundle(sedesGlobalesRef.current);
         setPlans(bundle.plans);
         setWorkOrders(bundle.workOrders);
         setZones(bundle.zones);
@@ -174,7 +194,7 @@ export function PreventiveWorkspace({
         setRefreshing(false);
       }
     },
-    [sedesGlobales]
+    []
   );
 
   useEffect(() => {
@@ -184,11 +204,16 @@ export function PreventiveWorkspace({
   const zonesLookup = useMemo(() => buildPreventiveZonesMap(zones), [zones]);
 
   const activeSedeLabel = useMemo(() => {
-    const clean = String(sedeActiva || '').trim();
-    if (!clean || clean === 'TODAS') return '';
-    const ref = normalizeSedeReference({ sedeId: clean }, zonesLookup);
-    return ref.sedeNombre || clean;
-  }, [sedeActiva, zonesLookup]);
+    if (!resolvedActiveSedeId || resolvedActiveSedeId === 'TODAS') return '';
+    if (sedeActivaNombre && sedeActivaNombre !== 'Todas las Sedes Consolidado') {
+      return sedeActivaNombre;
+    }
+    if (sedeActiva && typeof sedeActiva === 'object' && sedeActiva.nombre) {
+      return sedeActiva.nombre;
+    }
+    const ref = normalizeSedeReference({ sedeId: resolvedActiveSedeId }, zonesLookup);
+    return ref.sedeNombre || resolvedActiveSedeId;
+  }, [resolvedActiveSedeId, sedeActiva, sedeActivaNombre, zonesLookup]);
 
   const allEnrichedPlans = useMemo(
     () =>
@@ -207,10 +232,10 @@ export function PreventiveWorkspace({
     () =>
       filterPreventivePlans(
         allEnrichedPlans,
-        { activeSedeId: sedeActiva },
+        { activeSedeId: resolvedActiveSedeId },
         zonesLookup
       ),
-    [allEnrichedPlans, sedeActiva, zonesLookup]
+    [allEnrichedPlans, resolvedActiveSedeId, zonesLookup]
   );
 
   const visiblePlans = useMemo(
@@ -218,14 +243,14 @@ export function PreventiveWorkspace({
       filterPreventivePlans(
         allEnrichedPlans,
         {
-          activeSedeId: sedeActiva,
+          activeSedeId: resolvedActiveSedeId,
           search: searchQuery,
           urgency: urgencyFilter,
           scope: scopeFilter
         },
         zonesLookup
       ),
-    [allEnrichedPlans, scopeFilter, searchQuery, sedeActiva, urgencyFilter, zonesLookup]
+    [allEnrichedPlans, resolvedActiveSedeId, scopeFilter, searchQuery, urgencyFilter, zonesLookup]
   );
 
   const reliabilityMetrics = useMemo(
@@ -233,10 +258,10 @@ export function PreventiveWorkspace({
       computeReliabilityMetrics(
         plansInActiveSede,
         workOrders,
-        sedeActiva,
+        resolvedActiveSedeId,
         zonesLookup
       ),
-    [plansInActiveSede, sedeActiva, workOrders, zonesLookup]
+    [plansInActiveSede, resolvedActiveSedeId, workOrders, zonesLookup]
   );
 
   const selectedPlan = useMemo(
@@ -698,7 +723,7 @@ export function PreventiveWorkspace({
           equipment={equipment}
           directoryStaff={directoryStaff}
           specialties={specialties}
-          activeSedeId={sedeActiva}
+          activeSedeId={resolvedActiveSedeId}
           saving={savingPlan}
           onSubmit={handleSavePlan}
         />
