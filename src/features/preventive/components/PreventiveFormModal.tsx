@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Building2,
+  Check,
   Cpu,
+  Pencil,
   Plus,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react';
 import {
   extractAreasFromZone,
@@ -14,19 +17,27 @@ import {
 } from '../../../domain/cmms/cmmsCore';
 import { generateEntityId, hoyCaracasISO } from '../../../domain/finance/treasuryMath.js';
 import { cn } from '../../../shared/lib/cn';
-import { Button, Modal } from '../../../shared/ui';
-import type { SavePreventivePlanInput } from '../preventiveRepository';
+import { Badge, Button, Modal } from '../../../shared/ui';
+import {
+  registerPreventiveSpecialtyRecord,
+  type SavePreventivePlanInput
+} from '../preventiveRepository';
 import {
   buildPreventiveZonesMap,
   calculateNextDueDateISO,
   CANONICAL_FREQUENCY_UNITS,
   CANONICAL_PREVENTIVE_PRIORITIES,
+  deduplicatePreventiveSpecialties,
   DEFAULT_PREVENTIVE_SPECIALTIES,
+  formatChecklistItemSchedule,
   generateNextPreventivePlanCode,
+  normalizeChecklistItem,
   PREVENTIVE_FREQUENCY_META,
   PREVENTIVE_PRIORITY_META,
+  resolvePreventiveSpecialtySelection,
   type EnrichedPreventivePlanRecord,
   type PreventiveChecklistItem,
+  type PreventiveChecklistScheduleMode,
   type PreventiveDirectoryStaffMember,
   type PreventiveFrequencyUnit,
   type PreventivePriorityKey,
@@ -45,10 +56,30 @@ export interface PreventiveFormModalProps {
   specialties: string[];
   activeSedeId?: string | null;
   saving: boolean;
+  onRegisterSpecialty?: (
+    newSpecialty: string
+  ) => Promise<{ specialty: string; specialties: string[] }>;
   onSubmit: (
     input: SavePreventivePlanInput,
     existingRawDoc?: RawPreventivePlanDocument | null
   ) => Promise<void>;
+}
+
+const CHECKLIST_SCHEDULE_OPTIONS: ReadonlyArray<{
+  key: PreventiveChecklistScheduleMode;
+  label: string;
+}> = [
+  { key: 'PLAN', label: 'Según plan' },
+  { key: 'FECHA_FIJA', label: 'Fecha particular' },
+  { key: 'FRECUENCIA', label: 'Frecuencia propia' }
+];
+
+function getChecklistBadgeVariant(
+  mode: PreventiveChecklistScheduleMode
+): 'neutral' | 'sky' | 'indigo' {
+  if (mode === 'FECHA_FIJA') return 'sky';
+  if (mode === 'FRECUENCIA') return 'indigo';
+  return 'neutral';
 }
 
 interface NormalizedZoneOption {
@@ -76,6 +107,7 @@ export function PreventiveFormModal({
   specialties,
   activeSedeId,
   saving,
+  onRegisterSpecialty,
   onSubmit
 }: PreventiveFormModalProps) {
   const zonesLookup = useMemo(() => buildPreventiveZonesMap(zones), [zones]);
@@ -127,6 +159,12 @@ export function PreventiveFormModal({
   const [codigo, setCodigo] = useState('');
   const [nombre, setNombre] = useState('');
   const [especialidad, setEspecialidad] = useState<string>(DEFAULT_PREVENTIVE_SPECIALTIES[0]);
+  const [localSpecialties, setLocalSpecialties] = useState<string[]>([]);
+  const [isAddingSpecialty, setIsAddingSpecialty] = useState(false);
+  const [newSpecialtyDraft, setNewSpecialtyDraft] = useState('');
+  const [savingSpecialty, setSavingSpecialty] = useState(false);
+  const [specialtyError, setSpecialtyError] = useState('');
+
   const [priorityKey, setPriorityKey] = useState<PreventivePriorityKey>('ALTA');
   const [sedeId, setSedeId] = useState('');
   const [equipoId, setEquipoId] = useState('');
@@ -141,37 +179,95 @@ export function PreventiveFormModal({
   const [assigneeUid, setAssigneeUid] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [descripcion, setDescripcion] = useState('');
+
   const [checklistTasks, setChecklistTasks] = useState<PreventiveChecklistItem[]>([]);
   const [newTaskDraft, setNewTaskDraft] = useState('');
+  const [newTaskScheduleMode, setNewTaskScheduleMode] =
+    useState<PreventiveChecklistScheduleMode>('PLAN');
+  const [newTaskFixedDate, setNewTaskFixedDate] = useState(hoyCaracasISO());
+  const [newTaskFreqValue, setNewTaskFreqValue] = useState<number>(1);
+  const [newTaskFreqUnit, setNewTaskFreqUnit] = useState<PreventiveFrequencyUnit>('MESES');
+  const [checklistError, setChecklistError] = useState('');
+
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [editTaskText, setEditTaskText] = useState('');
+  const [editTaskScheduleMode, setEditTaskScheduleMode] =
+    useState<PreventiveChecklistScheduleMode>('PLAN');
+  const [editTaskFixedDate, setEditTaskFixedDate] = useState(hoyCaracasISO());
+  const [editTaskFreqValue, setEditTaskFreqValue] = useState<number>(1);
+  const [editTaskFreqUnit, setEditTaskFreqUnit] = useState<PreventiveFrequencyUnit>('MESES');
+
+  const availableSpecialties = useMemo(
+    () =>
+      deduplicatePreventiveSpecialties(
+        DEFAULT_PREVENTIVE_SPECIALTIES,
+        specialties,
+        localSpecialties,
+        especialidad ? [especialidad] : []
+      ),
+    [especialidad, localSpecialties, specialties]
+  );
+
+  const initializedSessionKeyRef = useRef<string>('');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initializedSessionKeyRef.current = '';
+      setIsAddingSpecialty(false);
+      setNewSpecialtyDraft('');
+      setSpecialtyError('');
+      setEditingTaskId(null);
+      setChecklistError('');
+      return;
+    }
+
+    const sessionKey = editingPlan ? `edit:${editingPlan.id}` : 'create:new';
+    if (initializedSessionKeyRef.current === sessionKey) {
+      return;
+    }
+    initializedSessionKeyRef.current = sessionKey;
+
+    const baseCatalog = deduplicatePreventiveSpecialties(
+      DEFAULT_PREVENTIVE_SPECIALTIES,
+      specialties,
+      localSpecialties
+    );
+    const today = hoyCaracasISO();
 
     if (editingPlan) {
       setIsStandalone(editingPlan.isStandalone);
       setCodigo(editingPlan.codigo);
       setNombre(editingPlan.nombre);
-      setEspecialidad(editingPlan.especialidad);
+      setEspecialidad(
+        resolvePreventiveSpecialtySelection(editingPlan.especialidad, baseCatalog)
+      );
       setPriorityKey(editingPlan.priorityKey);
       setSedeId(editingPlan.sedeId || zoneOptions[0]?.id || '');
       setEquipoId(editingPlan.equipoId || '');
       setAreaNombre(editingPlan.areaNombre || '');
       setFrequencyValue(editingPlan.frequencyValue);
       setFrequencyUnit(editingPlan.frequencyUnit);
-      setUltimaEjecucion(editingPlan.ultimaEjecucion || hoyCaracasISO());
+      setUltimaEjecucion(editingPlan.ultimaEjecucion || today);
       setProximaFecha(editingPlan.proximaFecha || '');
       setProximaFechaManual(Boolean(editingPlan.proximaFecha));
       setHorometroActual(String(editingPlan.horometroActual || 0));
       setProximoHorometro(
-        String(editingPlan.proximoHorometro || editingPlan.horometroActual + editingPlan.frequencyValue)
+        String(
+          editingPlan.proximoHorometro ||
+            editingPlan.horometroActual + editingPlan.frequencyValue
+        )
       );
       setAssigneeUid(editingPlan.assigneeUid || '');
       setIsActive(editingPlan.isActive);
       setDescripcion(editingPlan.protocoloTexto || editingPlan.descripcion || '');
-      setChecklistTasks(
-        editingPlan.checklistTasks.map((t) => ({ ...t }))
-      );
+      setChecklistTasks(editingPlan.checklistTasks.map((t) => ({ ...t })));
       setNewTaskDraft('');
+      setNewTaskScheduleMode('PLAN');
+      setNewTaskFixedDate(editingPlan.proximaFecha || today);
+      setNewTaskFreqValue(1);
+      setNewTaskFreqUnit('MESES');
+      setEditingTaskId(null);
+      setChecklistError('');
       return;
     }
 
@@ -179,16 +275,16 @@ export function PreventiveFormModal({
       activeSedeId && activeSedeId !== 'TODAS'
         ? activeSedeId
         : zoneOptions[0]?.id || '';
-    const today = hoyCaracasISO();
     const initialEqs = equipmentOptions.filter(
       (eq) => !defaultSede || !eq.sedeId || eq.sedeId === defaultSede
     );
     const firstEq = initialEqs[0];
+    const defaultDue = calculateNextDueDateISO(today, 3, 'MESES');
 
     setIsStandalone(initialEqs.length === 0);
     setCodigo(generateNextPreventivePlanCode(allPlans));
     setNombre('');
-    setEspecialidad(specialties[0] || DEFAULT_PREVENTIVE_SPECIALTIES[0]);
+    setEspecialidad(baseCatalog[0] || DEFAULT_PREVENTIVE_SPECIALTIES[0]);
     setPriorityKey('ALTA');
     setSedeId(defaultSede);
     setEquipoId(firstEq?.id || '');
@@ -196,7 +292,7 @@ export function PreventiveFormModal({
     setFrequencyValue(3);
     setFrequencyUnit('MESES');
     setUltimaEjecucion(today);
-    setProximaFecha(calculateNextDueDateISO(today, 3, 'MESES'));
+    setProximaFecha(defaultDue);
     setProximaFechaManual(false);
     setHorometroActual('0');
     setProximoHorometro('250');
@@ -205,7 +301,22 @@ export function PreventiveFormModal({
     setDescripcion('');
     setChecklistTasks([]);
     setNewTaskDraft('');
-  }, [activeSedeId, allPlans, editingPlan, equipmentOptions, open, specialties, zoneOptions]);
+    setNewTaskScheduleMode('PLAN');
+    setNewTaskFixedDate(defaultDue || today);
+    setNewTaskFreqValue(1);
+    setNewTaskFreqUnit('MESES');
+    setEditingTaskId(null);
+    setChecklistError('');
+  }, [
+    activeSedeId,
+    allPlans,
+    editingPlan,
+    equipmentOptions,
+    localSpecialties,
+    open,
+    specialties,
+    zoneOptions
+  ]);
 
   const computedPreviewDueDate = useMemo(
     () => calculateNextDueDateISO(ultimaEjecucion, frequencyValue, frequencyUnit),
@@ -249,14 +360,122 @@ export function PreventiveFormModal({
     }
   };
 
+  const persistNewSpecialty = async (rawValue: string): Promise<string> => {
+    const clean = rawValue.replace(/\s+/g, ' ').trim();
+    if (!clean) {
+      setSpecialtyError('Escribe un nombre válido para la especialidad.');
+      return '';
+    }
+    setSavingSpecialty(true);
+    setSpecialtyError('');
+    try {
+      const result = onRegisterSpecialty
+        ? await onRegisterSpecialty(clean)
+        : await registerPreventiveSpecialtyRecord(clean, availableSpecialties);
+      setLocalSpecialties((prev) =>
+        deduplicatePreventiveSpecialties(prev, result.specialties, [result.specialty])
+      );
+      setEspecialidad(result.specialty);
+      setNewSpecialtyDraft('');
+      setIsAddingSpecialty(false);
+      return result.specialty;
+    } catch {
+      const fallbackList = deduplicatePreventiveSpecialties(availableSpecialties, [clean]);
+      const resolved = resolvePreventiveSpecialtySelection(clean, fallbackList);
+      setLocalSpecialties(fallbackList);
+      setEspecialidad(resolved);
+      setNewSpecialtyDraft('');
+      setIsAddingSpecialty(false);
+      return resolved;
+    } finally {
+      setSavingSpecialty(false);
+    }
+  };
+
+  const buildChecklistTaskObject = (params: {
+    id: string;
+    texto: string;
+    obligatoria?: boolean;
+    scheduleMode: PreventiveChecklistScheduleMode;
+    fixedDate: string;
+    freqValue: number;
+    freqUnit: PreventiveFrequencyUnit;
+  }): PreventiveChecklistItem | null => {
+    const cleanTexto = params.texto.trim();
+    if (!cleanTexto) return null;
+
+    if (params.scheduleMode === 'FECHA_FIJA' && !params.fixedDate.trim()) {
+      setChecklistError('Selecciona la fecha particular para esta tarea.');
+      return null;
+    }
+
+    setChecklistError('');
+    return normalizeChecklistItem({
+      id: params.id,
+      texto: cleanTexto,
+      descripcion: cleanTexto,
+      obligatoria: params.obligatoria !== false,
+      scheduleMode: params.scheduleMode,
+      fechaFija: params.scheduleMode === 'FECHA_FIJA' ? params.fixedDate.trim() : undefined,
+      frequencyValue:
+        params.scheduleMode === 'FRECUENCIA'
+          ? Math.max(1, Math.trunc(Number(params.freqValue) || 1))
+          : undefined,
+      frequencyUnit: params.scheduleMode === 'FRECUENCIA' ? params.freqUnit : undefined
+    });
+  };
+
   const handleAddChecklistTask = () => {
     const clean = newTaskDraft.trim();
     if (!clean) return;
-    setChecklistTasks((prev) => [
-      ...prev,
-      { id: generateEntityId('chk'), descripcion: clean, obligatoria: true }
-    ]);
+
+    const built = buildChecklistTaskObject({
+      id: generateEntityId('chk'),
+      texto: clean,
+      obligatoria: true,
+      scheduleMode: newTaskScheduleMode,
+      fixedDate: newTaskFixedDate,
+      freqValue: newTaskFreqValue,
+      freqUnit: newTaskFreqUnit
+    });
+    if (!built) return;
+
+    setChecklistTasks((prev) => [...prev, built]);
     setNewTaskDraft('');
+    setNewTaskScheduleMode('PLAN');
+    setNewTaskFixedDate(proximaFecha || ultimaEjecucion || hoyCaracasISO());
+    setNewTaskFreqValue(1);
+    setNewTaskFreqUnit('MESES');
+  };
+
+  const handleStartEditTask = (task: PreventiveChecklistItem) => {
+    setEditingTaskId(task.id);
+    setEditTaskText(task.texto || task.descripcion);
+    setEditTaskScheduleMode(task.scheduleMode || 'PLAN');
+    setEditTaskFixedDate(
+      task.fechaFija || proximaFecha || ultimaEjecucion || hoyCaracasISO()
+    );
+    setEditTaskFreqValue(task.frequencyValue ?? 1);
+    setEditTaskFreqUnit(task.frequencyUnit ?? 'MESES');
+    setChecklistError('');
+  };
+
+  const handleSaveEditedTask = (originalTask: PreventiveChecklistItem) => {
+    const updated = buildChecklistTaskObject({
+      id: originalTask.id,
+      texto: editTaskText,
+      obligatoria: originalTask.obligatoria,
+      scheduleMode: editTaskScheduleMode,
+      fixedDate: editTaskFixedDate,
+      freqValue: editTaskFreqValue,
+      freqUnit: editTaskFreqUnit
+    });
+    if (!updated) return;
+
+    setChecklistTasks((prev) =>
+      prev.map((item) => (item.id === originalTask.id ? updated : item))
+    );
+    setEditingTaskId(null);
   };
 
   const handleMoveTask = (index: number, direction: -1 | 1) => {
@@ -272,6 +491,9 @@ export function PreventiveFormModal({
 
   const handleRemoveTask = (taskId: string) => {
     setChecklistTasks((prev) => prev.filter((t) => t.id !== taskId));
+    if (editingTaskId === taskId) {
+      setEditingTaskId(null);
+    }
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
@@ -282,13 +504,44 @@ export function PreventiveFormModal({
       (a) => a.nombre.toLowerCase() === areaNombre.trim().toLowerCase()
     );
 
-    const finalTasks = [...checklistTasks];
+    let resolvedSpecialty = especialidad;
+    if (isAddingSpecialty && newSpecialtyDraft.trim()) {
+      const created = await persistNewSpecialty(newSpecialtyDraft);
+      if (created) {
+        resolvedSpecialty = created;
+      }
+    }
+
+    let finalTasks = [...checklistTasks];
+    if (editingTaskId) {
+      const currentEdited = finalTasks.find((t) => t.id === editingTaskId);
+      if (currentEdited && editTaskText.trim()) {
+        const savedEdit = buildChecklistTaskObject({
+          id: currentEdited.id,
+          texto: editTaskText,
+          obligatoria: currentEdited.obligatoria,
+          scheduleMode: editTaskScheduleMode,
+          fixedDate: editTaskFixedDate,
+          freqValue: editTaskFreqValue,
+          freqUnit: editTaskFreqUnit
+        });
+        if (!savedEdit) return;
+        finalTasks = finalTasks.map((t) => (t.id === currentEdited.id ? savedEdit : t));
+      }
+    }
+
     if (newTaskDraft.trim()) {
-      finalTasks.push({
+      const pendingDraftTask = buildChecklistTaskObject({
         id: generateEntityId('chk'),
-        descripcion: newTaskDraft.trim(),
-        obligatoria: true
+        texto: newTaskDraft,
+        obligatoria: true,
+        scheduleMode: newTaskScheduleMode,
+        fixedDate: newTaskFixedDate,
+        freqValue: newTaskFreqValue,
+        freqUnit: newTaskFreqUnit
       });
+      if (!pendingDraftTask) return;
+      finalTasks.push(pendingDraftTask);
     }
 
     await onSubmit(
@@ -297,7 +550,7 @@ export function PreventiveFormModal({
         codigo: codigo.trim(),
         nombre: nombre.trim(),
         descripcion: descripcion.trim(),
-        especialidad,
+        especialidad: resolvedSpecialty,
         priorityKey,
         isStandalone,
         sedeId,
@@ -482,18 +735,84 @@ export function PreventiveFormModal({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Especialidad</label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-slate-700">Especialidad</label>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddingSpecialty((prev) => !prev);
+                  setSpecialtyError('');
+                }}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap',
+                  isAddingSpecialty
+                    ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                    : 'text-indigo-600 hover:bg-indigo-50 hover:text-indigo-800'
+                )}
+              >
+                {isAddingSpecialty ? (
+                  <>
+                    <X className="h-3 w-3 shrink-0" />
+                    Cancelar
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3 w-3 shrink-0" />
+                    Nueva especialidad
+                  </>
+                )}
+              </button>
+            </div>
+
             <select
               value={especialidad}
               onChange={(e) => setEspecialidad(e.target.value)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
             >
-              {specialties.map((sp) => (
+              {availableSpecialties.map((sp) => (
                 <option key={sp} value={sp}>
                   {sp}
                 </option>
               ))}
             </select>
+
+            {isAddingSpecialty && (
+              <div className="mt-1.5 rounded-lg border border-indigo-200 bg-indigo-50/60 p-2 space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newSpecialtyDraft}
+                    onChange={(e) => {
+                      setNewSpecialtyDraft(e.target.value);
+                      if (specialtyError) setSpecialtyError('');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void persistNewSpecialty(newSpecialtyDraft);
+                      }
+                    }}
+                    placeholder="Escribir nueva especialidad..."
+                    autoFocus
+                    className="flex-1 min-w-0 rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  />
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    loading={savingSpecialty}
+                    leftIcon={<Check className="h-3.5 w-3.5" />}
+                    onClick={() => void persistNewSpecialty(newSpecialtyDraft)}
+                    className="h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
+                  >
+                    Guardar
+                  </Button>
+                </div>
+                {specialtyError && (
+                  <p className="text-[11px] font-medium text-rose-600">{specialtyError}</p>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -639,83 +958,300 @@ export function PreventiveFormModal({
         </div>
 
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-xs font-semibold text-slate-800">
               Checklist de Actividades ({checklistTasks.length})
             </label>
             <span className="text-[11px] text-slate-500">
-              Se precargarán automáticamente al generar la OT
+              Cada tarea puede seguir al plan o tener su fecha particular / frecuencia propia
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              value={newTaskDraft}
-              onChange={(e) => setNewTaskDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleAddChecklistTask();
-                }
-              }}
-              placeholder="Escribe una actividad de verificación y presiona Agregar..."
-              className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-            />
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={handleAddChecklistTask}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Agregar tarea
-            </Button>
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newTaskDraft}
+                onChange={(e) => {
+                  setNewTaskDraft(e.target.value);
+                  if (checklistError) setChecklistError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddChecklistTask();
+                  }
+                }}
+                placeholder="Escribe una actividad de verificación y presiona Agregar..."
+                className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                leftIcon={<Plus className="h-3.5 w-3.5" />}
+                onClick={handleAddChecklistTask}
+                className="whitespace-nowrap shrink-0"
+              >
+                Agregar tarea
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap">
+                Programación:
+              </span>
+
+              <div className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5">
+                {CHECKLIST_SCHEDULE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      setNewTaskScheduleMode(opt.key);
+                      if (opt.key === 'FECHA_FIJA' && !newTaskFixedDate) {
+                        setNewTaskFixedDate(proximaFecha || ultimaEjecucion || hoyCaracasISO());
+                      }
+                      if (checklistError) setChecklistError('');
+                    }}
+                    className={cn(
+                      'rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors',
+                      newTaskScheduleMode === opt.key
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {newTaskScheduleMode === 'FECHA_FIJA' && (
+                <input
+                  type="date"
+                  aria-label="Fecha particular de la tarea"
+                  value={newTaskFixedDate}
+                  onChange={(e) => {
+                    setNewTaskFixedDate(e.target.value);
+                    if (checklistError) setChecklistError('');
+                  }}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+              )}
+
+              {newTaskScheduleMode === 'FRECUENCIA' && (
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-600 whitespace-nowrap">Cada</span>
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label="Frecuencia numérica de la tarea"
+                    value={newTaskFreqValue}
+                    onChange={(e) =>
+                      setNewTaskFreqValue(Math.max(1, Math.trunc(Number(e.target.value) || 1)))
+                    }
+                    className="w-16 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  />
+                  <select
+                    aria-label="Unidad de frecuencia de la tarea"
+                    value={newTaskFreqUnit}
+                    onChange={(e) =>
+                      setNewTaskFreqUnit(e.target.value as PreventiveFrequencyUnit)
+                    }
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  >
+                    {CANONICAL_FREQUENCY_UNITS.map((unit) => (
+                      <option key={unit} value={unit}>
+                        {PREVENTIVE_FREQUENCY_META[unit].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {checklistError && (
+              <p className="text-[11px] font-medium text-rose-600">{checklistError}</p>
+            )}
           </div>
 
           {checklistTasks.length > 0 && (
-            <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-              {checklistTasks.map((task, idx) => (
-                <div
-                  key={task.id}
-                  className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-[11px] font-semibold text-slate-400 tabular-nums w-5 shrink-0">
-                      {idx + 1}.
-                    </span>
-                    <span className="text-slate-800 truncate">{task.descripcion}</span>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
+              {checklistTasks.map((task, idx) => {
+                const isEditingRow = editingTaskId === task.id;
+                const scheduleLabel = formatChecklistItemSchedule(task);
+
+                if (isEditingRow) {
+                  return (
+                    <div
+                      key={task.id}
+                      className="bg-indigo-50/40 px-3 py-2.5 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-semibold text-indigo-700 tabular-nums w-5 shrink-0">
+                          {idx + 1}.
+                        </span>
+                        <input
+                          type="text"
+                          value={editTaskText}
+                          onChange={(e) => setEditTaskText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveEditedTask(task);
+                            }
+                          }}
+                          autoFocus
+                          className="flex-1 min-w-0 rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pl-7">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5">
+                            {CHECKLIST_SCHEDULE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                onClick={() => setEditTaskScheduleMode(opt.key)}
+                                className={cn(
+                                  'rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors',
+                                  editTaskScheduleMode === opt.key
+                                    ? 'bg-indigo-600 text-white shadow-2xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {editTaskScheduleMode === 'FECHA_FIJA' && (
+                            <input
+                              type="date"
+                              value={editTaskFixedDate}
+                              onChange={(e) => setEditTaskFixedDate(e.target.value)}
+                              className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-xs tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                            />
+                          )}
+
+                          {editTaskScheduleMode === 'FRECUENCIA' && (
+                            <div className="inline-flex items-center gap-1">
+                              <span className="text-[11px] text-slate-600">Cada</span>
+                              <input
+                                type="number"
+                                min={1}
+                                value={editTaskFreqValue}
+                                onChange={(e) =>
+                                  setEditTaskFreqValue(
+                                    Math.max(1, Math.trunc(Number(e.target.value) || 1))
+                                  )
+                                }
+                                className="w-16 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-xs tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                              />
+                              <select
+                                value={editTaskFreqUnit}
+                                onChange={(e) =>
+                                  setEditTaskFreqUnit(e.target.value as PreventiveFrequencyUnit)
+                                }
+                                className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                              >
+                                {CANONICAL_FREQUENCY_UNITS.map((unit) => (
+                                  <option key={unit} value={unit}>
+                                    {PREVENTIVE_FREQUENCY_META[unit].label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            leftIcon={<X className="h-3 w-3" />}
+                            onClick={() => setEditingTaskId(null)}
+                            className="h-7 px-2 text-[11px] whitespace-nowrap"
+                          >
+                            Cancelar
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            leftIcon={<Check className="h-3 w-3" />}
+                            onClick={() => handleSaveEditedTask(task)}
+                            className="h-7 px-2.5 text-[11px] whitespace-nowrap"
+                          >
+                            Aplicar
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={task.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-50/70"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="text-[11px] font-semibold text-slate-400 tabular-nums w-5 shrink-0">
+                        {idx + 1}.
+                      </span>
+                      <span className="text-slate-800 truncate">
+                        {task.texto || task.descripcion}
+                      </span>
+                      <Badge
+                        variant={getChecklistBadgeVariant(task.scheduleMode)}
+                        className="tabular-nums shrink-0 text-[11px]"
+                      >
+                        {scheduleLabel}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditTask(task)}
+                        aria-label="Editar tarea"
+                        title="Editar texto o programación de la tarea"
+                        className="p-1 rounded text-slate-400 hover:bg-indigo-50 hover:text-indigo-700"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveTask(idx, -1)}
+                        aria-label="Subir tarea"
+                        className="p-1 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === checklistTasks.length - 1}
+                        onClick={() => handleMoveTask(idx, 1)}
+                        aria-label="Bajar tarea"
+                        className="p-1 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveTask(task.id)}
+                        aria-label="Eliminar tarea"
+                        className="p-1 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => handleMoveTask(idx, -1)}
-                      aria-label="Subir tarea"
-                      className="p-1 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === checklistTasks.length - 1}
-                      onClick={() => handleMoveTask(idx, 1)}
-                      aria-label="Bajar tarea"
-                      className="p-1 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveTask(task.id)}
-                      aria-label="Eliminar tarea"
-                      className="p-1 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

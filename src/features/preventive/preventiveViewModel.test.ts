@@ -6,10 +6,17 @@ import {
   canUserTriggerPreventiveOt,
   classifyPreventiveStatus,
   computeReliabilityMetrics,
+  deduplicatePreventiveSpecialties,
+  DEFAULT_PREVENTIVE_SPECIALTIES,
   enrichPreventivePlans,
   filterPreventivePlans,
+  formatChecklistItemSchedule,
+  formatChecklistTaskForWorkOrderActivity,
   generateNextPreventiveOtFolio,
   generateNextPreventivePlanCode,
+  getPreventiveSpecialtyComparisonKey,
+  normalizeChecklistItem,
+  resolvePreventiveSpecialtySelection,
   type RawPreventivePlanDocument
 } from './preventiveViewModel';
 
@@ -417,5 +424,168 @@ describe('preventiveViewModel', () => {
     expect(emptyMetrics.totalPlans).toBe(0);
     expect(emptyMetrics.scheduleCompliancePct).toBe(100);
     expect(emptyMetrics.preventiveRatioPct).toBe(0);
+  });
+
+  it('depura y deduplica especialidades con/sin etiqueta normativa (ej. ISO 7396) preservando especialidades libres', () => {
+    const defaultKeys = DEFAULT_PREVENTIVE_SPECIALTIES.map((sp) =>
+      getPreventiveSpecialtyComparisonKey(sp)
+    );
+    expect(new Set(defaultKeys).size).toBe(DEFAULT_PREVENTIVE_SPECIALTIES.length);
+
+    const mergedForward = deduplicatePreventiveSpecialties(
+      ['Gases Medicinales y Vacío Clínico (ISO 7396)', 'Electromedicina y Soporte de Vida'],
+      [
+        'Gases Medicinales y Vacío Clínico',
+        '  electromedicina   y soporte de vida ',
+        'Criogenia y Banco de Sangre',
+        'Calibración Biomédica (Turno A)',
+        'Calibración Biomédica (Turno B)'
+      ]
+    );
+
+    expect(mergedForward).toEqual([
+      'Gases Medicinales y Vacío Clínico (ISO 7396)',
+      'Electromedicina y Soporte de Vida',
+      'Criogenia y Banco de Sangre',
+      'Calibración Biomédica (Turno A)',
+      'Calibración Biomédica (Turno B)'
+    ]);
+
+    const mergedReverse = deduplicatePreventiveSpecialties(
+      ['Gases Medicinales y Vacío Clínico'],
+      ['Gases Medicinales y Vacío Clínico (ISO 7396)']
+    );
+    expect(mergedReverse).toEqual(['Gases Medicinales y Vacío Clínico (ISO 7396)']);
+
+    expect(
+      resolvePreventiveSpecialtySelection('Gases Medicinales y Vacío Clínico', mergedForward)
+    ).toBe('Gases Medicinales y Vacío Clínico (ISO 7396)');
+    expect(
+      resolvePreventiveSpecialtySelection('Robótica Quirúrgica', mergedForward)
+    ).toBe('Robótica Quirúrgica');
+  });
+
+  it('normaliza y formatea tareas de checklist para modos PLAN, FECHA_FIJA, FRECUENCIA y strings legacy', () => {
+    const legacyStringTask = normalizeChecklistItem('  Limpieza de serpentín  ', 0)!;
+    expect(legacyStringTask).toMatchObject({
+      id: 'chk_1',
+      texto: 'Limpieza de serpentín',
+      descripcion: 'Limpieza de serpentín',
+      obligatoria: true,
+      scheduleMode: 'PLAN'
+    });
+    expect(formatChecklistItemSchedule(legacyStringTask)).toBe('Según plan');
+    expect(formatChecklistItemSchedule('Tarea string directa')).toBe('Según plan');
+    expect(formatChecklistTaskForWorkOrderActivity(legacyStringTask)).toBe(
+      'Limpieza de serpentín'
+    );
+
+    const planModeTask = normalizeChecklistItem(
+      { id: 'chk_plan', texto: 'Inspección de manómetros', scheduleMode: 'PLAN' },
+      1
+    )!;
+    expect(planModeTask.scheduleMode).toBe('PLAN');
+    expect(formatChecklistItemSchedule(planModeTask)).toBe('Según plan');
+
+    const fixedDateTask = normalizeChecklistItem(
+      {
+        id: 'chk_date',
+        texto: 'Certificación anual NFPA 99',
+        scheduleMode: 'FECHA_FIJA',
+        fechaFija: '2026-11-20'
+      },
+      2
+    )!;
+    expect(fixedDateTask).toMatchObject({
+      id: 'chk_date',
+      texto: 'Certificación anual NFPA 99',
+      descripcion: 'Certificación anual NFPA 99',
+      scheduleMode: 'FECHA_FIJA',
+      fechaFija: '2026-11-20'
+    });
+    expect(formatChecklistItemSchedule(fixedDateTask)).toBe('Fecha: 2026-11-20');
+    expect(formatChecklistTaskForWorkOrderActivity(fixedDateTask)).toBe(
+      'Certificación anual NFPA 99 [Fecha: 2026-11-20]'
+    );
+
+    // Fecha inválida degrada de forma tolerante a PLAN
+    const invalidDateTask = normalizeChecklistItem(
+      {
+        id: 'chk_bad_date',
+        texto: 'Verificación de alarma',
+        scheduleMode: 'FECHA_FIJA',
+        fechaFija: 'fecha-invalida'
+      },
+      3
+    )!;
+    expect(invalidDateTask.scheduleMode).toBe('PLAN');
+    expect(formatChecklistItemSchedule(invalidDateTask)).toBe('Según plan');
+
+    const customFreqDays = normalizeChecklistItem(
+      {
+        id: 'chk_freq_d',
+        texto: 'Cambio de prefiltros HEPA',
+        scheduleMode: 'FRECUENCIA',
+        frequencyValue: 15,
+        frequencyUnit: 'DIAS'
+      },
+      4
+    )!;
+    expect(customFreqDays).toMatchObject({
+      scheduleMode: 'FRECUENCIA',
+      frequencyValue: 15,
+      frequencyUnit: 'DIAS'
+    });
+    expect(formatChecklistItemSchedule(customFreqDays)).toBe('Cada 15 días');
+    expect(formatChecklistTaskForWorkOrderActivity(customFreqDays)).toBe(
+      'Cambio de prefiltros HEPA [Cada 15 días]'
+    );
+
+    const customFreqHours = normalizeChecklistItem(
+      {
+        id: 'chk_freq_h',
+        texto: 'Cambio de aceite compresor',
+        scheduleMode: 'FRECUENCIA',
+        frequencyValue: 500,
+        frequencyUnit: 'HORAS'
+      },
+      5
+    )!;
+    expect(formatChecklistItemSchedule(customFreqHours)).toBe('Cada 500 h');
+    expect(formatChecklistTaskForWorkOrderActivity(customFreqHours)).toBe(
+      'Cambio de aceite compresor [Cada 500 h]'
+    );
+
+    // Exportación Excel incluye columna dedicada de programación por tarea
+    const [enrichedWithCustomChecklist] = enrichPreventivePlans(
+      [
+        {
+          id: 'mp_sched_tasks',
+          codigo: 'MP-IGC-099',
+          nombre: 'MP Integral Gases',
+          sedeId: 'zone_clinica_norte',
+          proximaFecha: '2026-08-01',
+          actividadesChecklist: [
+            'Revisión general de fugas',
+            fixedDateTask,
+            customFreqDays
+          ]
+        }
+      ],
+      SAMPLE_ZONES,
+      [],
+      [],
+      [],
+      '2026-06-15'
+    );
+
+    const sheets = buildPreventiveExportSheets([enrichedWithCustomChecklist]);
+    const checklistSheet = sheets[1];
+    expect(checklistSheet.columns.some((col) => col.key === 'programacionTarea')).toBe(true);
+    expect(checklistSheet.rows.map((r) => r.programacionTarea)).toEqual([
+      'Según plan',
+      'Fecha: 2026-11-20',
+      'Cada 15 días'
+    ]);
   });
 });

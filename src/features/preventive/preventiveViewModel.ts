@@ -213,7 +213,8 @@ export const DEFAULT_PREVENTIVE_SPECIALTIES: readonly string[] = [
   'Electromedicina y Soporte de Vida',
   'Plantas Eléctricas, UPS y Sistemas de Potencia (NFPA 110)',
   'Sistemas Contra Incendios y Bombas Hidroneumáticas (NFPA 25)',
-  'Infraestructura Civil y Arquitectura Clínica'
+  'Esterilización, Autoclaves y Vapor Clínico',
+  'Infraestructura y Obras Civiles Clínicas'
 ] as const;
 
 const CEO_SAFEGUARD_EMAILS = new Set([
@@ -270,10 +271,17 @@ export interface PreventiveDirectoryStaffMember {
   sedeAsignada: string;
 }
 
+export type PreventiveChecklistScheduleMode = 'PLAN' | 'FECHA_FIJA' | 'FRECUENCIA';
+
 export interface PreventiveChecklistItem {
   id: string;
+  texto: string;
   descripcion: string;
   obligatoria: boolean;
+  scheduleMode: PreventiveChecklistScheduleMode;
+  fechaFija?: string;
+  frequencyValue?: number;
+  frequencyUnit?: PreventiveFrequencyUnit;
 }
 
 export interface PreventiveExecutionEntry {
@@ -553,6 +561,71 @@ export function formatFrequencyLabel(
   return `Cada ${val} ${meta.label.toLowerCase()}`;
 }
 
+const NORMATIVE_SPECIALTY_SUFFIX_RE =
+  /\s*\((?:norma\s+)?(?:nfpa|iso|ashrae|iec|asme|ieee|astm|nom|din|une)\b[^)]*\)\s*$/i;
+
+export function getPreventiveSpecialtyComparisonKey(raw: unknown): string {
+  const collapsed = cleanText(raw).replace(/\s+/g, ' ');
+  if (!collapsed) return '';
+  const withoutNormativeTag = collapsed.replace(NORMATIVE_SPECIALTY_SUFFIX_RE, '').trim();
+  return stripDiacriticsUpper(withoutNormativeTag || collapsed);
+}
+
+/**
+ * Fusiona y deduplica listas de especialidades técnicas eliminando duplicados por
+ * mayúsculas/acentos, espacios repetidos y variantes con/sin etiqueta normativa
+ * entre paréntesis (ej. "Gases Medicinales y Vacío Clínico" vs "... (ISO 7396)").
+ */
+export function deduplicatePreventiveSpecialties(
+  ...sources: Array<ReadonlyArray<unknown> | null | undefined>
+): string[] {
+  const result: string[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const list of sources) {
+    if (!Array.isArray(list)) continue;
+    for (const rawItem of list) {
+      const collapsed = cleanText(rawItem).replace(/\s+/g, ' ');
+      if (!collapsed) continue;
+      const key = getPreventiveSpecialtyComparisonKey(collapsed);
+      if (!key) continue;
+
+      const existingIdx = indexByKey.get(key);
+      if (existingIdx === undefined) {
+        indexByKey.set(key, result.length);
+        result.push(collapsed);
+      } else {
+        const existingLabel = result[existingIdx];
+        const existingHasNormTag = NORMATIVE_SPECIALTY_SUFFIX_RE.test(existingLabel);
+        const candidateHasNormTag = NORMATIVE_SPECIALTY_SUFFIX_RE.test(collapsed);
+        if (!existingHasNormTag && candidateHasNormTag) {
+          result[existingIdx] = collapsed;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+export function resolvePreventiveSpecialtySelection(
+  rawSpecialty: unknown,
+  availableSpecialties: ReadonlyArray<string>
+): string {
+  const collapsed = cleanText(rawSpecialty).replace(/\s+/g, ' ');
+  if (!collapsed) {
+    return availableSpecialties[0] || DEFAULT_PREVENTIVE_SPECIALTIES[0];
+  }
+  const exact = availableSpecialties.find((item) => item === collapsed);
+  if (exact) return exact;
+
+  const targetKey = getPreventiveSpecialtyComparisonKey(collapsed);
+  const canonicalMatch = availableSpecialties.find(
+    (item) => getPreventiveSpecialtyComparisonKey(item) === targetKey
+  );
+  return canonicalMatch || collapsed;
+}
+
 function parseGregorianISODate(
   raw: unknown
 ): { year: number; month: number; day: number; iso: string } | null {
@@ -778,7 +851,183 @@ export function normalizePreventiveDirectoryStaff(
   return out.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
 }
 
-function normalizeChecklistTasks(rawPlan: RawPreventivePlanDocument): PreventiveChecklistItem[] {
+export function normalizeChecklistScheduleMode(raw: unknown): PreventiveChecklistScheduleMode {
+  const token = stripDiacriticsUpper(raw);
+  if (
+    token === 'FECHA_FIJA' ||
+    token === 'FECHA_PARTICULAR' ||
+    token === 'FECHA' ||
+    token === 'PARTICULAR' ||
+    token === 'FIXED_DATE'
+  ) {
+    return 'FECHA_FIJA';
+  }
+  if (
+    token === 'FRECUENCIA' ||
+    token === 'FRECUENCIA_PROPIA' ||
+    token === 'FREQUENCY' ||
+    token === 'CUSTOM_FREQUENCY'
+  ) {
+    return 'FRECUENCIA';
+  }
+  return 'PLAN';
+}
+
+export function normalizeChecklistItem(
+  entry: unknown,
+  index = 0
+): PreventiveChecklistItem | null {
+  if (typeof entry === 'string') {
+    const texto = entry.trim();
+    if (!texto) return null;
+    return {
+      id: `chk_${index + 1}`,
+      texto,
+      descripcion: texto,
+      obligatoria: true,
+      scheduleMode: 'PLAN'
+    };
+  }
+
+  if (entry && typeof entry === 'object') {
+    const rec = entry as Record<string, unknown>;
+    const texto = cleanText(rec.texto || rec.descripcion || rec.titulo || rec.nombre);
+    if (!texto) return null;
+
+    const id = cleanText(rec.id) || `chk_${index + 1}`;
+    const obligatoria = rec.obligatoria !== false;
+    const parsedFixedDate =
+      parseGregorianISODate(
+        rec.fechaFija ?? rec.fechaParticular ?? rec.dueDate ?? rec.fecha
+      )?.iso || '';
+
+    const hasExplicitMode = cleanText(rec.scheduleMode).length > 0;
+    const hasCustomFreqFields =
+      rec.frequencyValue !== undefined ||
+      rec.frequencyUnit !== undefined ||
+      rec.frecuenciaCantidad !== undefined ||
+      rec.frecuenciaUnidad !== undefined;
+
+    const requestedMode: PreventiveChecklistScheduleMode = hasExplicitMode
+      ? normalizeChecklistScheduleMode(rec.scheduleMode)
+      : parsedFixedDate
+        ? 'FECHA_FIJA'
+        : hasCustomFreqFields
+          ? 'FRECUENCIA'
+          : 'PLAN';
+
+    if (requestedMode === 'FECHA_FIJA') {
+      if (parsedFixedDate) {
+        return {
+          id,
+          texto,
+          descripcion: texto,
+          obligatoria,
+          scheduleMode: 'FECHA_FIJA',
+          fechaFija: parsedFixedDate
+        };
+      }
+      return {
+        id,
+        texto,
+        descripcion: texto,
+        obligatoria,
+        scheduleMode: 'PLAN'
+      };
+    }
+
+    if (requestedMode === 'FRECUENCIA') {
+      const frequencyValue = Math.max(
+        1,
+        Math.trunc(Number(rec.frequencyValue ?? rec.frecuenciaCantidad) || 1)
+      );
+      const frequencyUnit = normalizeFrequencyUnit(
+        rec.frequencyUnit ?? rec.frecuenciaUnidad
+      );
+      return {
+        id,
+        texto,
+        descripcion: texto,
+        obligatoria,
+        scheduleMode: 'FRECUENCIA',
+        frequencyValue,
+        frequencyUnit
+      };
+    }
+
+    return {
+      id,
+      texto,
+      descripcion: texto,
+      obligatoria,
+      scheduleMode: 'PLAN'
+    };
+  }
+
+  return null;
+}
+
+export function formatChecklistItemSchedule(item: unknown): string {
+  if (!item || typeof item === 'string') {
+    return 'Según plan';
+  }
+  if (typeof item !== 'object') {
+    return 'Según plan';
+  }
+
+  const rec = item as Record<string, unknown>;
+  const parsedFixedDate =
+    parseGregorianISODate(
+      rec.fechaFija ?? rec.fechaParticular ?? rec.dueDate ?? rec.fecha
+    )?.iso || '';
+  const hasExplicitMode = cleanText(rec.scheduleMode).length > 0;
+  const hasCustomFreqFields =
+    rec.frequencyValue !== undefined ||
+    rec.frequencyUnit !== undefined ||
+    rec.frecuenciaCantidad !== undefined ||
+    rec.frecuenciaUnidad !== undefined;
+
+  const mode: PreventiveChecklistScheduleMode = hasExplicitMode
+    ? normalizeChecklistScheduleMode(rec.scheduleMode)
+    : parsedFixedDate
+      ? 'FECHA_FIJA'
+      : hasCustomFreqFields
+        ? 'FRECUENCIA'
+        : 'PLAN';
+
+  if (mode === 'FECHA_FIJA' && parsedFixedDate) {
+    return `Fecha: ${parsedFixedDate}`;
+  }
+
+  if (mode === 'FRECUENCIA') {
+    const val = Math.max(
+      1,
+      Math.trunc(Number(rec.frequencyValue ?? rec.frecuenciaCantidad) || 1)
+    );
+    const unit = normalizeFrequencyUnit(rec.frequencyUnit ?? rec.frecuenciaUnidad);
+    return formatFrequencyLabel(val, unit);
+  }
+
+  return 'Según plan';
+}
+
+export function formatChecklistTaskForWorkOrderActivity(
+  task: PreventiveChecklistItem | Record<string, unknown> | string
+): string {
+  const normalized = normalizeChecklistItem(task, 0);
+  if (!normalized) return '';
+  if (normalized.scheduleMode === 'PLAN') {
+    return normalized.texto;
+  }
+  const scheduleLabel = formatChecklistItemSchedule(normalized);
+  return scheduleLabel && scheduleLabel !== 'Según plan'
+    ? `${normalized.texto} [${scheduleLabel}]`
+    : normalized.texto;
+}
+
+export function normalizeChecklistTasks(
+  rawPlan: RawPreventivePlanDocument
+): PreventiveChecklistItem[] {
   const rawList = Array.isArray(rawPlan.actividadesChecklist)
     ? rawPlan.actividadesChecklist
     : Array.isArray(rawPlan.tareas)
@@ -789,27 +1038,9 @@ function normalizeChecklistTasks(rawPlan: RawPreventivePlanDocument): Preventive
 
   const tasks: PreventiveChecklistItem[] = [];
   rawList.forEach((entry, index) => {
-    if (typeof entry === 'string') {
-      const desc = entry.trim();
-      if (desc) {
-        tasks.push({
-          id: `chk_${index + 1}`,
-          descripcion: desc,
-          obligatoria: true
-        });
-      }
-      return;
-    }
-    if (entry && typeof entry === 'object') {
-      const rec = entry as Record<string, unknown>;
-      const desc = cleanText(rec.descripcion || rec.titulo || rec.texto || rec.nombre);
-      if (desc) {
-        tasks.push({
-          id: cleanText(rec.id) || `chk_${index + 1}`,
-          descripcion: desc,
-          obligatoria: rec.obligatoria !== false
-        });
-      }
+    const normalized = normalizeChecklistItem(entry, index);
+    if (normalized) {
+      tasks.push(normalized);
     }
   });
 
@@ -1432,6 +1663,7 @@ export function buildPreventiveExportSheets(
         activo: plan.isStandalone ? plan.areaNombre : `${plan.equipoCodigo} · ${plan.equipoNombre}`,
         pasoNumero: 1,
         descripcionTarea: plan.protocoloTexto || 'Inspección preventiva general',
+        programacionTarea: 'Según plan',
         obligatoria: 'Sí'
       });
       continue;
@@ -1443,7 +1675,8 @@ export function buildPreventiveExportSheets(
         sede: plan.sedeNombre,
         activo: plan.isStandalone ? plan.areaNombre : `${plan.equipoCodigo} · ${plan.equipoNombre}`,
         pasoNumero: index + 1,
-        descripcionTarea: task.descripcion,
+        descripcionTarea: task.texto || task.descripcion,
+        programacionTarea: formatChecklistItemSchedule(task),
         obligatoria: task.obligatoria ? 'Sí' : 'Opcional'
       });
     });
@@ -1481,6 +1714,7 @@ export function buildPreventiveExportSheets(
         { header: 'Activo / Área', key: 'activo', width: 28 },
         { header: 'Paso #', key: 'pasoNumero', width: 10, numFmt: '#,##0' },
         { header: 'Actividad / Verificación', key: 'descripcionTarea', width: 52 },
+        { header: 'Programación Tarea', key: 'programacionTarea', width: 22 },
         { header: 'Requerido', key: 'obligatoria', width: 12 }
       ],
       rows: checklistRows

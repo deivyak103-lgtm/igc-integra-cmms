@@ -25,7 +25,11 @@ import {
   TabsList,
   TabsTrigger
 } from '../../../shared/ui';
-import type { EnrichedPreventivePlanRecord } from '../preventiveViewModel';
+import {
+  formatChecklistItemSchedule,
+  type EnrichedPreventivePlanRecord,
+  type PreventiveChecklistScheduleMode
+} from '../preventiveViewModel';
 
 export interface PreventiveDetailDrawerProps {
   plan: EnrichedPreventivePlanRecord | null;
@@ -104,9 +108,10 @@ export function PreventiveDetailDrawer({
                 size="sm"
                 loading={triggeringOt}
                 disabled={plan.hasActiveOpenOt}
+                leftIcon={<Play className="h-3.5 w-3.5" />}
                 onClick={() => onTriggerOt(plan)}
+                className="whitespace-nowrap shrink-0"
               >
-                <Play className="h-3.5 w-3.5" />
                 {plan.hasActiveOpenOt ? `OT activa (${plan.latestOpenOtFolio})` : 'Generar OT'}
               </Button>
             )}
@@ -115,9 +120,10 @@ export function PreventiveDetailDrawer({
               <Button
                 variant="secondary"
                 size="sm"
+                leftIcon={<CalendarCheck className="h-3.5 w-3.5" />}
                 onClick={() => onOpenExecuteModal(plan)}
+                className="whitespace-nowrap shrink-0"
               >
-                <CalendarCheck className="h-3.5 w-3.5" />
                 Registrar ejecución
               </Button>
             )}
@@ -127,9 +133,10 @@ export function PreventiveDetailDrawer({
                 <Button
                   variant="secondary"
                   size="sm"
+                  leftIcon={<Pencil className="h-3.5 w-3.5" />}
                   onClick={() => onOpenEditModal(plan)}
+                  className="whitespace-nowrap shrink-0"
                 >
-                  <Pencil className="h-3.5 w-3.5" />
                   Editar
                 </Button>
 
@@ -137,27 +144,26 @@ export function PreventiveDetailDrawer({
                   variant="secondary"
                   size="sm"
                   loading={togglingActive}
-                  onClick={() => onToggleActive(plan, !plan.isActive)}
-                >
-                  {plan.isActive ? (
-                    <>
+                  leftIcon={
+                    plan.isActive ? (
                       <PauseCircle className="h-3.5 w-3.5 text-amber-600" />
-                      Pausar
-                    </>
-                  ) : (
-                    <>
+                    ) : (
                       <PlayCircle className="h-3.5 w-3.5 text-emerald-600" />
-                      Activar
-                    </>
-                  )}
+                    )
+                  }
+                  onClick={() => onToggleActive(plan, !plan.isActive)}
+                  className="whitespace-nowrap shrink-0"
+                >
+                  {plan.isActive ? 'Pausar' : 'Activar'}
                 </Button>
 
                 <Button
                   variant="danger"
                   size="sm"
+                  leftIcon={<Trash2 className="h-3.5 w-3.5" />}
                   onClick={() => onOpenDeleteModal(plan)}
+                  className="whitespace-nowrap shrink-0"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
                   Eliminar
                 </Button>
               </>
@@ -248,17 +254,38 @@ export function PreventiveDetailDrawer({
               />
             ) : (
               <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                {plan.checklistTasks.map((task, idx) => (
-                  <div key={task.id} className="flex items-start gap-3 px-3.5 py-2.5 text-xs">
-                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[11px] tabular-nums shrink-0 mt-0.5">
-                      {idx + 1}
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-slate-800 font-medium">{task.descripcion}</p>
+                {plan.checklistTasks.map((task, idx) => {
+                  const mode: PreventiveChecklistScheduleMode = task.scheduleMode || 'PLAN';
+                  const scheduleLabel = formatChecklistItemSchedule(task);
+                  const badgeVariant =
+                    mode === 'FECHA_FIJA'
+                      ? 'sky'
+                      : mode === 'FRECUENCIA'
+                        ? 'indigo'
+                        : 'neutral';
+
+                  return (
+                    <div
+                      key={task.id}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[11px] tabular-nums shrink-0 mt-0.5">
+                          {idx + 1}
+                        </span>
+                        <p className="text-slate-800 font-medium break-words">
+                          {task.texto || task.descripcion}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Badge variant={badgeVariant} className="tabular-nums">
+                          {scheduleLabel}
+                        </Badge>
+                        <CheckSquare className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                      </div>
                     </div>
-                    <CheckSquare className="h-3.5 w-3.5 text-slate-400 shrink-0 mt-0.5" />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </TabsContent>

@@ -36,6 +36,7 @@ import {
   deletePreventivePlanRecord,
   fetchPreventiveWorkspaceBundle,
   markPlanExecutedRecord,
+  registerPreventiveSpecialtyRecord,
   savePreventivePlanRecord,
   togglePreventivePlanActiveRecord,
   triggerWorkOrderFromPlan,
@@ -48,6 +49,7 @@ import {
   canUserManagePreventive,
   canUserTriggerPreventiveOt,
   computeReliabilityMetrics,
+  deduplicatePreventiveSpecialties,
   DEFAULT_PREVENTIVE_SPECIALTIES,
   enrichPreventivePlans,
   filterPreventivePlans,
@@ -238,6 +240,21 @@ export function PreventiveWorkspace({
     [allEnrichedPlans, resolvedActiveSedeId, zonesLookup]
   );
 
+  const scheduleScopePlans = useMemo(
+    () =>
+      filterPreventivePlans(
+        allEnrichedPlans,
+        {
+          activeSedeId: resolvedActiveSedeId,
+          search: searchQuery,
+          urgency: 'ALL',
+          scope: scopeFilter
+        },
+        zonesLookup
+      ),
+    [allEnrichedPlans, resolvedActiveSedeId, scopeFilter, searchQuery, zonesLookup]
+  );
+
   const visiblePlans = useMemo(
     () =>
       filterPreventivePlans(
@@ -281,6 +298,16 @@ export function PreventiveWorkspace({
     setFormModalOpen(true);
   };
 
+  const handleRegisterSpecialty = useCallback(
+    async (newSpecialty: string) => {
+      const result = await registerPreventiveSpecialtyRecord(newSpecialty, specialties);
+      setSpecialties(result.specialties);
+      toast.success(`Especialidad «${result.specialty}» disponible.`);
+      return result;
+    },
+    [specialties]
+  );
+
   const handleSavePlan = async (
     input: SavePreventivePlanInput,
     existingRawDoc?: RawPreventivePlanDocument | null
@@ -292,6 +319,11 @@ export function PreventiveWorkspace({
         saved,
         ...prev.filter((item) => String(item.id || '') !== String(saved.id || ''))
       ]);
+      if (saved.especialidad) {
+        setSpecialties((prev) =>
+          deduplicatePreventiveSpecialties(prev, [saved.especialidad])
+        );
+      }
       setFormModalOpen(false);
       setEditingPlan(null);
       toast.success(
@@ -463,9 +495,9 @@ export function PreventiveWorkspace({
               variant="secondary"
               size="sm"
               loading={refreshing}
+              leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
               onClick={() => void loadWorkspaceData(true)}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
               Actualizar
             </Button>
 
@@ -473,15 +505,19 @@ export function PreventiveWorkspace({
               variant="secondary"
               size="sm"
               loading={exporting}
+              leftIcon={<FileSpreadsheet className="h-3.5 w-3.5" />}
               onClick={() => void handleExportExcel()}
             >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
               Exportar Excel
             </Button>
 
             {canManagePreventive && (
-              <Button variant="primary" size="sm" onClick={handleOpenNewPlan}>
-                <Plus className="h-4 w-4" />
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<Plus className="h-4 w-4" />}
+                onClick={handleOpenNewPlan}
+              >
                 Nuevo plan MP
               </Button>
             )}
@@ -670,7 +706,10 @@ export function PreventiveWorkspace({
 
           {viewMode === 'schedule' ? (
             <PreventiveScheduleBoard
-              plans={visiblePlans}
+              plans={scheduleScopePlans}
+              activeSedeId={resolvedActiveSedeId}
+              urgencyFilter={urgencyFilter}
+              onResetUrgencyFilter={() => setUrgencyFilter('ALL')}
               canManagePreventive={canManagePreventive}
               canTriggerOt={canTriggerOt}
               triggeringPlanId={triggeringPlanId}
@@ -725,6 +764,7 @@ export function PreventiveWorkspace({
           specialties={specialties}
           activeSedeId={resolvedActiveSedeId}
           saving={savingPlan}
+          onRegisterSpecialty={handleRegisterSpecialty}
           onSubmit={handleSavePlan}
         />
       )}

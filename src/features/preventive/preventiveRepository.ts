@@ -1,8 +1,9 @@
-import { collection, deleteDoc, doc, getDocs, setDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
 import { db } from '../../config/firebase';
 import { generateEntityId, hoyCaracasISO } from '../../domain/finance/treasuryMath.js';
 import { getEquipment, getZones } from '../../services/assetsService';
 import {
+  addSpecialty,
   DEFAULT_SPECIALTIES,
   getPreventivePlans,
   getSpecialties,
@@ -12,15 +13,20 @@ import {
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
 import {
   calculateNextDueDateISO,
+  deduplicatePreventiveSpecialties,
   DEFAULT_PREVENTIVE_SPECIALTIES,
+  formatChecklistItemSchedule,
+  formatChecklistTaskForWorkOrderActivity,
   formatFrequencyLabel,
   generateNextPreventiveOtFolio,
   generateNextPreventivePlanCode,
+  normalizeChecklistItem,
   normalizeFrequencyUnit,
   normalizePreventiveDirectoryStaff,
   normalizePreventivePriority,
   PREVENTIVE_FREQUENCY_META,
   PREVENTIVE_PRIORITY_META,
+  resolvePreventiveSpecialtySelection,
   type EnrichedPreventivePlanRecord,
   type PreventiveChecklistItem,
   type PreventiveDirectoryStaffMember,
@@ -203,6 +209,63 @@ async function fetchWorkOrdersTolerant(): Promise<Array<Record<string, unknown>>
   return Array.from(byId.values());
 }
 
+async function fetchPreventiveSpecialtiesCatalogSafe(): Promise<string[]> {
+  try {
+    const snap = await getDoc(doc(db, 'igc_catalogos', 'especialidades_preventivas'));
+    if (snap.exists()) {
+      const data = snap.data();
+      if (Array.isArray(data?.lista)) {
+        return data.lista.map((item) => String(item || '').trim()).filter(Boolean);
+      }
+    }
+  } catch {
+    // Fallback silencioso si no hay red o permisos
+  }
+  return [];
+}
+
+/**
+ * Registra una nueva especialidad técnica sin duplicados, disponible de inmediato y
+ * persistida de forma tolerante en `maintenanceService.addSpecialty` (Firestore/localStorage)
+ * y en `igc_catalogos/especialidades_preventivas`.
+ */
+export async function registerPreventiveSpecialtyRecord(
+  rawSpecialty: string,
+  currentSpecialties: ReadonlyArray<string> = []
+): Promise<{ specialty: string; specialties: string[] }> {
+  const clean = String(rawSpecialty ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) {
+    throw new Error('Escribe un nombre válido para la especialidad técnica.');
+  }
+
+  const persistedFromService = await addSpecialty(clean).catch(() => []);
+  const deduplicated = deduplicatePreventiveSpecialties(
+    DEFAULT_PREVENTIVE_SPECIALTIES,
+    currentSpecialties,
+    Array.isArray(persistedFromService) ? persistedFromService : [],
+    [clean]
+  );
+
+  await setDoc(
+    doc(db, 'igc_catalogos', 'especialidades_preventivas'),
+    {
+      lista: deduplicated,
+      updatedAt: new Date().toISOString()
+    },
+    { merge: true }
+  ).catch(() => {
+    // Fallback tolerante si el rol actual o la conexión no permiten escritura remota
+  });
+
+  const resolved = resolvePreventiveSpecialtySelection(clean, deduplicated);
+  return {
+    specialty: resolved,
+    specialties: deduplicated
+  };
+}
+
 /**
  * Carga paralela tolerante del espacio de trabajo de Confiabilidad y MP (`MOD_5_PREVENTIVOS`).
  * Lee exclusivamente `igc_directorio_interno` para personal técnico (cero PII).
@@ -210,13 +273,14 @@ async function fetchWorkOrdersTolerant(): Promise<Array<Record<string, unknown>>
 export async function fetchPreventiveWorkspaceBundle(
   sedesGlobalesFallback: RawZoneDocument[] = []
 ): Promise<PreventiveWorkspaceBundle> {
-  const [plansRes, woRes, zonesRes, eqRes, dirRes, specRes] = await Promise.all([
+  const [plansRes, woRes, zonesRes, eqRes, dirRes, specRes, catalogSpecRes] = await Promise.all([
     getPreventivePlans().catch(() => []),
     fetchWorkOrdersTolerant(),
     getZones().catch(() => []),
     getEquipment().catch(() => []),
     fetchDirectoryStaffSafe(),
-    getSpecialties().catch(() => [...DEFAULT_SPECIALTIES])
+    getSpecialties().catch(() => [...DEFAULT_SPECIALTIES]),
+    fetchPreventiveSpecialtiesCatalogSafe()
   ]);
 
   const deletedPlans = readJsonIdSet(DELETED_PLANS_CACHE_KEY);
@@ -231,10 +295,16 @@ export async function fetchPreventiveWorkspaceBundle(
 
   const equipment = Array.isArray(eqRes) ? (eqRes as Array<Record<string, unknown>>) : [];
 
-  const mergedSpecialtiesSet = new Set<string>([
-    ...DEFAULT_PREVENTIVE_SPECIALTIES,
-    ...(Array.isArray(specRes) ? specRes.map((s) => String(s || '').trim()).filter(Boolean) : [])
-  ]);
+  const planSpecialties = plans
+    .map((p) => String(p?.especialidad || '').trim())
+    .filter(Boolean);
+
+  const deduplicatedSpecialties = deduplicatePreventiveSpecialties(
+    DEFAULT_PREVENTIVE_SPECIALTIES,
+    Array.isArray(specRes) ? specRes : DEFAULT_SPECIALTIES,
+    catalogSpecRes,
+    planSpecialties
+  );
 
   return {
     plans,
@@ -242,7 +312,7 @@ export async function fetchPreventiveWorkspaceBundle(
     zones,
     equipment,
     directoryStaff: dirRes,
-    specialties: Array.from(mergedSpecialtiesSet)
+    specialties: deduplicatedSpecialties
   };
 }
 
@@ -298,12 +368,28 @@ export async function savePreventivePlanRecord(
   const zonasLigadasIds = input.isStandalone && cleanAreaId ? [cleanAreaId] : [];
 
   const serializedChecklist = (input.checklistTasks || [])
-    .map((task, idx) => ({
-      id: String(task.id || '').trim() || `chk_${idx + 1}`,
-      descripcion: String(task.descripcion || '').trim(),
-      obligatoria: task.obligatoria !== false
-    }))
-    .filter((task) => task.descripcion.length > 0);
+    .map((task, idx) => normalizeChecklistItem(task, idx))
+    .filter((task): task is PreventiveChecklistItem => Boolean(task))
+    .map((task) => {
+      const record: Record<string, unknown> = {
+        id: task.id,
+        texto: task.texto,
+        descripcion: task.texto,
+        obligatoria: task.obligatoria !== false,
+        scheduleMode: task.scheduleMode
+      };
+      if (task.scheduleMode === 'FECHA_FIJA' && task.fechaFija) {
+        record.fechaFija = task.fechaFija;
+      } else if (task.scheduleMode === 'FRECUENCIA') {
+        record.frequencyValue = task.frequencyValue ?? 1;
+        record.frequencyUnit = task.frequencyUnit ?? 'MESES';
+      }
+      return record;
+    });
+
+  const cleanEspecialidad =
+    String(input.especialidad || '').replace(/\s+/g, ' ').trim() ||
+    DEFAULT_PREVENTIVE_SPECIALTIES[0];
 
   const descripcionText = String(input.descripcion || '').trim();
   const horometroActual = Math.max(0, Number(input.horometroActual) || 0);
@@ -323,8 +409,7 @@ export async function savePreventivePlanRecord(
     titulo: nombre,
     descripcion: descripcionText,
     protocoloTexto: descripcionText,
-    especialidad:
-      String(input.especialidad || '').trim() || DEFAULT_PREVENTIVE_SPECIALTIES[0],
+    especialidad: cleanEspecialidad,
     origenCriterio:
       String(input.origenCriterio || existingRawDoc?.origenCriterio || '').trim() ||
       'Norma NFPA 99 / Manual del Fabricante',
@@ -364,6 +449,7 @@ export async function savePreventivePlanRecord(
 
   await setDoc(doc(db, 'preventivePlans', planId), documentToSave, { merge: true });
   syncPreventiveLocalCache(documentToSave);
+  void registerPreventiveSpecialtyRecord(cleanEspecialidad).catch(() => {});
 
   if (equiposLigadosIds.length > 0 || zonasLigadasIds.length > 0) {
     const linkTargetsFn = linkPlanToTargets as unknown as (
@@ -418,7 +504,9 @@ export async function triggerWorkOrderFromPlan(
     plan.checklistTasks.length > 0
       ? plan.checklistTasks.map((task) => ({
           id: generateEntityId('act'),
-          descripcion: task.descripcion,
+          descripcion: formatChecklistTaskForWorkOrderActivity(task),
+          programacion: formatChecklistItemSchedule(task),
+          scheduleMode: task.scheduleMode,
           completada: false
         }))
       : [
@@ -427,6 +515,8 @@ export async function triggerWorkOrderFromPlan(
             descripcion:
               plan.protocoloTexto ||
               `Ejecutar protocolo preventivo ${plan.codigo} (${plan.nombre})`,
+            programacion: 'Según plan',
+            scheduleMode: 'PLAN',
             completada: false
           }
         ];
