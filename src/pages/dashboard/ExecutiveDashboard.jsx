@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../../config/firebase';
 import { collection, getDocs, deleteDoc, doc } from 'firebase/firestore';
-import * as XLSX from 'xlsx';
+import { toast } from 'sonner';
+import { hoyCaracasISO } from '../../domain/finance/treasuryMath.js';
+import { exportSheetsToExcel } from '../../shared/lib/exportExcel';
 import {
   getTreasuryData,
   saveTreasuryData,
@@ -968,64 +970,133 @@ export default function ExecutiveDashboard({
     );
   };
 
-  const exportarTesoreriaExcel = () => {
-    const wb = XLSX.utils.book_new();
+  const exportarTesoreriaExcel = async () => {
+    try {
+      const resumenCajas = [
+        {
+          Categoria: 'Caja Principal Efectivo USD (Total Consolidado)',
+          Titular_Detalle: 'Suma de Custodia + Digital + Bancos Bs',
+          Moneda: 'USD',
+          Saldo: saldoTotalCajaUSD
+        },
+        {
+          Categoria: 'Caja Principal - Base Mínima Intocable',
+          Titular_Detalle: 'Reserva Estratégica Protegida',
+          Moneda: 'USD',
+          Saldo: baseMinimaReservaUSD
+        },
+        {
+          Categoria: 'Caja Principal - Efectivo Libre Disponible',
+          Titular_Detalle: 'Disponible para Reinversión y Gastos',
+          Moneda: 'USD',
+          Saldo: efectivoLibreCajaUSD
+        },
+        {
+          Categoria: 'Capital en Materiales, Repuestos y Herramientas (Kardex)',
+          Titular_Detalle: `${inventarioKardex.totalItemsCount} renglones en almacén`,
+          Moneda: 'USD',
+          Saldo: inventarioKardex.valorTotalAlmacenUSD
+        },
+        ...(tesoreria?.accionistas || []).map((a) => ({
+          Categoria: 'Efectivo en Custodia de Accionista',
+          Titular_Detalle: `${a.nombre} (${a.cargo})`,
+          Moneda: 'USD',
+          Saldo: Number(a.saldoCustodiaUSD || 0)
+        })),
+        ...(tesoreria?.plataformasUSD || []).map((p) => ({
+          Categoria: 'Plataforma Electrónica USD',
+          Titular_Detalle: `${p.nombre} (${p.tipo})`,
+          Moneda: 'USD',
+          Saldo: Number(p.saldoUSD || 0)
+        })),
+        ...(tesoreria?.bancosNacionalesBs || []).map((b) => ({
+          Categoria: 'Banco Nacional en Bolívares',
+          Titular_Detalle: `${b.nombre} (${b.numeroCuenta})`,
+          Moneda: 'BS',
+          Saldo: Number(b.saldoActualBs || 0)
+        }))
+      ];
 
-    const resumenCajas = [
-      {
-        Categoria: 'Caja Principal Efectivo USD (Total Consolidado)',
-        Titular_Detalle: 'Suma de Custodia + Digital + Bancos Bs',
-        Moneda: 'USD',
-        Saldo: saldoTotalCajaUSD
-      },
-      {
-        Categoria: 'Caja Principal - Base Mínima Intocable',
-        Titular_Detalle: 'Reserva Estratégica Protegida',
-        Moneda: 'USD',
-        Saldo: baseMinimaReservaUSD
-      },
-      {
-        Categoria: 'Caja Principal - Efectivo Libre Disponible',
-        Titular_Detalle: 'Disponible para Reinversión y Gastos',
-        Moneda: 'USD',
-        Saldo: efectivoLibreCajaUSD
-      },
-      {
-        Categoria: 'Capital en Materiales, Repuestos y Herramientas (Kardex)',
-        Titular_Detalle: `${inventarioKardex.totalItemsCount} renglones en almacén`,
-        Moneda: 'USD',
-        Saldo: inventarioKardex.valorTotalAlmacenUSD
-      },
-      ...(tesoreria?.accionistas || []).map((a) => ({
-        Categoria: 'Efectivo en Custodia de Accionista',
-        Titular_Detalle: `${a.nombre} (${a.cargo})`,
-        Moneda: 'USD',
-        Saldo: Number(a.saldoCustodiaUSD || 0)
-      })),
-      ...(tesoreria?.plataformasUSD || []).map((p) => ({
-        Categoria: 'Plataforma Electrónica USD',
-        Titular_Detalle: `${p.nombre} (${p.tipo})`,
-        Moneda: 'USD',
-        Saldo: Number(p.saldoUSD || 0)
-      })),
-      ...(tesoreria?.bancosNacionalesBs || []).map((b) => ({
-        Categoria: 'Banco Nacional en Bolívares',
-        Titular_Detalle: `${b.nombre} (${b.numeroCuenta})`,
-        Moneda: 'BS',
-        Saldo: Number(b.saldoActualBs || 0)
-      }))
-    ];
+      const bitacoraRaw = Array.isArray(tesoreria?.bitacoraMovimientos)
+        ? tesoreria.bitacoraMovimientos
+        : [];
 
-    const wsResumen = XLSX.utils.json_to_sheet(resumenCajas);
-    XLSX.utils.book_append_sheet(wb, wsResumen, 'Resumen_Tesoreria');
+      const construirHojaDinamica = (nombreHoja, filasOriginales, filaVaciaFallback) => {
+        const filasBase =
+          Array.isArray(filasOriginales) && filasOriginales.length > 0
+            ? filasOriginales
+            : [filaVaciaFallback];
 
-    const wsMovimientos = XLSX.utils.json_to_sheet(tesoreria?.bitacoraMovimientos || []);
-    XLSX.utils.book_append_sheet(wb, wsMovimientos, 'Bitacora_Movimientos');
+        const clavesSet = new Set();
+        filasBase.forEach((fila) => {
+          if (fila && typeof fila === 'object') {
+            Object.keys(fila).forEach((clave) => clavesSet.add(clave));
+          }
+        });
 
-    XLSX.writeFile(
-      wb,
-      `TESORERIA_CONSOLIDADA_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.xlsx`
-    );
+        const claves =
+          clavesSet.size > 0 ? Array.from(clavesSet) : Object.keys(filaVaciaFallback);
+
+        const rows = filasBase.map((fila) => {
+          const normalizada = {};
+          claves.forEach((clave) => {
+            const val = fila?.[clave];
+            if (val === undefined || val === null) {
+              normalizada[clave] = '';
+            } else if (typeof val === 'object' && !(val instanceof Date)) {
+              normalizada[clave] = JSON.stringify(val);
+            } else {
+              normalizada[clave] = val;
+            }
+          });
+          return normalizada;
+        });
+
+        const columns = claves.map((clave) => {
+          const maxLen = rows.reduce((acc, r) => {
+            const texto = r[clave] === null || r[clave] === undefined ? '' : String(r[clave]);
+            return Math.max(acc, texto.length);
+          }, clave.length);
+
+          return {
+            header: clave,
+            key: clave,
+            width: Math.min(44, Math.max(16, maxLen + 4)),
+            ...(/saldo|monto|usd|bs|ves|total|tasa/i.test(clave) ? { numFmt: '#,##0.00' } : {})
+          };
+        });
+
+        return {
+          name: nombreHoja,
+          columns,
+          rows
+        };
+      };
+
+      const hojaResumen = construirHojaDinamica('Resumen_Tesoreria', resumenCajas, {
+        Categoria: 'Sin registros de tesorería',
+        Titular_Detalle: '-',
+        Moneda: 'USD',
+        Saldo: 0
+      });
+
+      const hojaMovimientos = construirHojaDinamica('Bitacora_Movimientos', bitacoraRaw, {
+        Fecha: hoyCaracasISO(),
+        Estado: 'Sin movimientos registrados en bitácora'
+      });
+
+      await exportSheetsToExcel(
+        `TESORERIA_CONSOLIDADA_IGC_INTEGRA_${hoyCaracasISO()}.xlsx`,
+        [hojaResumen, hojaMovimientos]
+      );
+      toast.success('Reporte consolidado de tesorería exportado a Excel.');
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo exportar la tesorería consolidada a Excel.'
+      );
+    }
   };
 
   // ============================================================================

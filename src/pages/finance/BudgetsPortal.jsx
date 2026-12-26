@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import * as XLSX from 'xlsx';
+import { toast } from 'sonner';
+import { hoyCaracasISO } from '../../domain/finance/treasuryMath.js';
+import { exportSheetsToExcel } from '../../shared/lib/exportExcel';
 import CorporateLogo from '../../components/CorporateLogo';
 import {
   getBudgets,
@@ -1509,29 +1511,13 @@ export default function BudgetsPortal({
     mostrarAlerta('🗑️ Gasto eliminado y saldo revertido.');
   };
 
-  const exportarSabanaSENIATExcel = () => {
-    const filas = [];
-    presupuestosFiltrados.forEach((b) => {
-      const infoOT = obtenerEstadoRealOT(b);
-      const facturas = obtenerFacturasNormalizadasDePresupuesto(b);
-      if (facturas.length === 0) {
-        filas.push({
-          Oferta_Nro: b.codigo || b.code,
-          Cliente_Sede: b.clienteNombre || b.clientName,
-          RIF_Cliente: b.clienteRif || '',
-          Proyecto: b.titulo || b.title,
-          Estado_Comercial: b.estadoComercial || b.status,
-          Estado_Trabajo_OT: infoOT.etiqueta,
-          Factura_Fiscal: 'SIN FACTURAR',
-          Control_SENIAT: 'N/A',
-          Tramo_Concepto: 'Pendiente',
-          Monto_Base_USD: Number(b.subtotalUSD || 0),
-          Neto_Cobrar_USD: Number(b.totalUSD || 0),
-          Conciliacion: 'PENDIENTE',
-          Cuenta_Destino: 'N/A'
-        });
-      } else {
-        facturas.forEach((f) => {
+  const exportarSabanaSENIATExcel = async () => {
+    try {
+      const filas = [];
+      presupuestosFiltrados.forEach((b) => {
+        const infoOT = obtenerEstadoRealOT(b);
+        const facturas = obtenerFacturasNormalizadasDePresupuesto(b);
+        if (facturas.length === 0) {
           filas.push({
             Oferta_Nro: b.codigo || b.code,
             Cliente_Sede: b.clienteNombre || b.clientName,
@@ -1539,43 +1525,104 @@ export default function BudgetsPortal({
             Proyecto: b.titulo || b.title,
             Estado_Comercial: b.estadoComercial || b.status,
             Estado_Trabajo_OT: infoOT.etiqueta,
-            Factura_Fiscal: f.numeroFacturaFiscal,
-            Control_SENIAT: f.numeroControlSENIAT,
-            Tramo_Concepto: f.conceptoTramo,
-            Monto_Base_USD: Number(f.montoBaseUSD || 0),
-            Neto_Cobrar_USD: Number(f.netoACobrarUSD || 0),
-            Conciliacion: f.conciliada ? 'CONCILIADA' : 'PENDIENTE',
-            Cuenta_Destino: f.cuentaDestinoNombre || 'Pendiente'
+            Factura_Fiscal: 'SIN FACTURAR',
+            Control_SENIAT: 'N/A',
+            Tramo_Concepto: 'Pendiente',
+            Monto_Base_USD: Number(b.subtotalUSD || 0),
+            Neto_Cobrar_USD: Number(b.totalUSD || 0),
+            Conciliacion: 'PENDIENTE',
+            Cuenta_Destino: 'N/A'
           });
-        });
-      }
-    });
+        } else {
+          facturas.forEach((f) => {
+            filas.push({
+              Oferta_Nro: b.codigo || b.code,
+              Cliente_Sede: b.clienteNombre || b.clientName,
+              RIF_Cliente: b.clienteRif || '',
+              Proyecto: b.titulo || b.title,
+              Estado_Comercial: b.estadoComercial || b.status,
+              Estado_Trabajo_OT: infoOT.etiqueta,
+              Factura_Fiscal: f.numeroFacturaFiscal,
+              Control_SENIAT: f.numeroControlSENIAT,
+              Tramo_Concepto: f.conceptoTramo,
+              Monto_Base_USD: Number(f.montoBaseUSD || 0),
+              Neto_Cobrar_USD: Number(f.netoACobrarUSD || 0),
+              Conciliacion: f.conciliada ? 'CONCILIADA' : 'PENDIENTE',
+              Cuenta_Destino: f.cuentaDestinoNombre || 'Pendiente'
+            });
+          });
+        }
+      });
 
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(filas);
-    XLSX.utils.book_append_sheet(wb, ws, 'Facturacion_Ventas_SENIAT');
+      const filasGastos = transaccionesGastos.map((g) => ({
+        Fecha: g.fecha,
+        Tipo: g.tipo,
+        Con_Factura_Fiscal: g.tieneFacturaFiscal ? 'SÍ' : 'SIN FACTURA',
+        Nro_Factura_Compra: g.numeroFacturaFiscal || 'N/A',
+        Nro_Control: g.numeroControlSENIAT || 'N/A',
+        Proveedor: g.proveedor || 'N/A',
+        RIF_Proveedor: g.rifProveedor || 'N/A',
+        Categoria: g.categoria,
+        Concepto: g.concepto,
+        OT_Vinculada: g.otFolio || 'General',
+        Cuenta_Pagadora: g.cuentaPagadoraNombre || 'Tesorería',
+        Monto_USD: Number(g.montoUSD || 0)
+      }));
 
-    const filasGastos = transaccionesGastos.map((g) => ({
-      Fecha: g.fecha,
-      Tipo: g.tipo,
-      Con_Factura_Fiscal: g.tieneFacturaFiscal ? 'SÍ' : 'SIN FACTURA',
-      Nro_Factura_Compra: g.numeroFacturaFiscal || 'N/A',
-      Nro_Control: g.numeroControlSENIAT || 'N/A',
-      Proveedor: g.proveedor || 'N/A',
-      RIF_Proveedor: g.rifProveedor || 'N/A',
-      Categoria: g.categoria,
-      Concepto: g.concepto,
-      OT_Vinculada: g.otFolio || 'General',
-      Cuenta_Pagadora: g.cuentaPagadoraNombre || 'Tesorería',
-      Monto_USD: Number(g.montoUSD || 0)
-    }));
-    const wsGastos = XLSX.utils.json_to_sheet(filasGastos);
-    XLSX.utils.book_append_sheet(wb, wsGastos, 'Libro_Compras_Gastos');
+      const columnasVentas = [
+        { header: 'Oferta_Nro', key: 'Oferta_Nro', width: 18 },
+        { header: 'Cliente_Sede', key: 'Cliente_Sede', width: 28 },
+        { header: 'RIF_Cliente', key: 'RIF_Cliente', width: 16 },
+        { header: 'Proyecto', key: 'Proyecto', width: 32 },
+        { header: 'Estado_Comercial', key: 'Estado_Comercial', width: 18 },
+        { header: 'Estado_Trabajo_OT', key: 'Estado_Trabajo_OT', width: 20 },
+        { header: 'Factura_Fiscal', key: 'Factura_Fiscal', width: 18 },
+        { header: 'Control_SENIAT', key: 'Control_SENIAT', width: 18 },
+        { header: 'Tramo_Concepto', key: 'Tramo_Concepto', width: 24 },
+        { header: 'Monto_Base_USD', key: 'Monto_Base_USD', width: 18, numFmt: '#,##0.00' },
+        { header: 'Neto_Cobrar_USD', key: 'Neto_Cobrar_USD', width: 18, numFmt: '#,##0.00' },
+        { header: 'Conciliacion', key: 'Conciliacion', width: 16 },
+        { header: 'Cuenta_Destino', key: 'Cuenta_Destino', width: 22 }
+      ];
 
-    XLSX.writeFile(
-      wb,
-      `LIBRO_CONTABLE_SENIAT_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.xlsx`
-    );
+      const columnasGastos = [
+        { header: 'Fecha', key: 'Fecha', width: 14 },
+        { header: 'Tipo', key: 'Tipo', width: 14 },
+        { header: 'Con_Factura_Fiscal', key: 'Con_Factura_Fiscal', width: 18 },
+        { header: 'Nro_Factura_Compra', key: 'Nro_Factura_Compra', width: 20 },
+        { header: 'Nro_Control', key: 'Nro_Control', width: 18 },
+        { header: 'Proveedor', key: 'Proveedor', width: 26 },
+        { header: 'RIF_Proveedor', key: 'RIF_Proveedor', width: 16 },
+        { header: 'Categoria', key: 'Categoria', width: 20 },
+        { header: 'Concepto', key: 'Concepto', width: 32 },
+        { header: 'OT_Vinculada', key: 'OT_Vinculada', width: 16 },
+        { header: 'Cuenta_Pagadora', key: 'Cuenta_Pagadora', width: 22 },
+        { header: 'Monto_USD', key: 'Monto_USD', width: 16, numFmt: '#,##0.00' }
+      ];
+
+      await exportSheetsToExcel(
+        `LIBRO_CONTABLE_SENIAT_IGC_INTEGRA_${hoyCaracasISO()}.xlsx`,
+        [
+          {
+            name: 'Facturacion_Ventas_SENIAT',
+            columns: columnasVentas,
+            rows: filas
+          },
+          {
+            name: 'Libro_Compras_Gastos',
+            columns: columnasGastos,
+            rows: filasGastos
+          }
+        ]
+      );
+      toast.success('Libro contable SENIAT exportado a Excel.');
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo exportar el libro contable SENIAT a Excel.'
+      );
+    }
   };
 
   const presupuestosFiltrados = presupuestos.filter((b) => {
