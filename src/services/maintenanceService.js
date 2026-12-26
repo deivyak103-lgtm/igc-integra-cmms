@@ -3,41 +3,18 @@ import { db } from '../config/firebase';
 import {
   collection,
   getDocs,
-  addDoc,
-  updateDoc,
   deleteDoc,
   doc,
   setDoc,
   getDoc
 } from 'firebase/firestore';
 import { getEquipment, updateEquipment, getZones, updateZone } from './assetsService';
+import { formatFirestoreDeleteError } from '../shared/lib/firestoreDeleteError';
 
 const STORAGE_KEYS = {
   PREVENTIVE_PLANS: 'igc_preventive_cache',
   SPECIALTIES: 'igc_custom_specialties_v2',
-  WORK_ORDERS: 'igc_workorders_cache',
-  DELETED_PLANS: 'igc_deleted_preventive_ids'
-};
-
-const obtenerSetPlanesEliminados = () => {
-  try {
-    const arr = JSON.parse(localStorage.getItem(STORAGE_KEYS.DELETED_PLANS) || '[]');
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
-};
-
-const agregarPlanesEliminados = (ids = []) => {
-  try {
-    const setActual = obtenerSetPlanesEliminados();
-    ids.forEach((id) => {
-      if (id) setActual.add(id);
-    });
-    localStorage.setItem(STORAGE_KEYS.DELETED_PLANS, JSON.stringify(Array.from(setActual)));
-  } catch {
-    // Ignorar error de storage
-  }
+  WORK_ORDERS: 'igc_workorders_cache'
 };
 
 // ============================================================================
@@ -231,31 +208,32 @@ export const INITIAL_PREVENTIVE_PLANS_SEED = [];
 // 4. CRUD DE BIBLIOTECA DE PLANES PREVENTIVOS MAESTROS (CON BORRADO REAL EN NUBE)
 // ============================================================================
 export const getPreventivePlans = async () => {
-  const eliminados = obtenerSetPlanesEliminados();
   const mapa = new Map();
+  let leyoNube = false;
 
   try {
     const snap = await getDocs(collection(db, 'preventivePlans'));
+    leyoNube = true;
     snap.forEach((d) => {
-      if (!eliminados.has(d.id)) {
-        mapa.set(d.id, { id: d.id, ...d.data() });
-      }
+      mapa.set(d.id, { id: d.id, ...d.data() });
     });
   } catch (err) {
     console.warn('Leyendo planes preventivos desde caché local:', err);
   }
 
-  try {
-    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.PREVENTIVE_PLANS) || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (loc && loc.id && !eliminados.has(loc.id) && !mapa.has(loc.id)) {
-          mapa.set(loc.id, loc);
-        }
-      });
+  if (!leyoNube) {
+    try {
+      const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.PREVENTIVE_PLANS) || '[]');
+      if (Array.isArray(locales)) {
+        locales.forEach((loc) => {
+          if (loc && loc.id && !mapa.has(loc.id)) {
+            mapa.set(loc.id, loc);
+          }
+        });
+      }
+    } catch {
+      // Fallback vacío
     }
-  } catch {
-    // Fallback vacío
   }
 
   const base = Array.from(mapa.values());
@@ -313,13 +291,6 @@ export const createPreventivePlan = async (planData) => {
 
   const semaforo = evaluarSemaforoPreventivo(nuevoPlan);
   const planConSemaforo = { ...nuevoPlan, ...semaforo };
-
-  // Si el ID estaba en la lista de eliminados, quitarlo al volver a crearlo
-  const eliminados = obtenerSetPlanesEliminados();
-  if (eliminados.has(idDoc)) {
-    eliminados.delete(idDoc);
-    localStorage.setItem(STORAGE_KEYS.DELETED_PLANS, JSON.stringify(Array.from(eliminados)));
-  }
 
   try {
     await setDoc(doc(db, 'preventivePlans', idDoc), planConSemaforo, { merge: true });
@@ -386,16 +357,21 @@ export const updatePreventivePlan = async (id, updates) => {
 
 export const deletePreventivePlan = async (id) => {
   if (!id) return false;
-  agregarPlanesEliminados([id]);
-
-  const actuales = await getPreventivePlans();
-  const filtrados = actuales.filter((p) => p.id !== id);
-  localStorage.setItem(STORAGE_KEYS.PREVENTIVE_PLANS, JSON.stringify(filtrados));
 
   try {
-    await deleteDoc(doc(db, 'preventivePlans', id)).catch(() => {});
+    await deleteDoc(doc(db, 'preventivePlans', id));
   } catch (err) {
-    console.warn('Eliminando plan preventivo en local:', err);
+    throw formatFirestoreDeleteError(err, 'el plan preventivo');
+  }
+
+  try {
+    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.PREVENTIVE_PLANS) || '[]');
+    if (Array.isArray(locales)) {
+      const filtrados = locales.filter((p) => p && p.id !== id);
+      localStorage.setItem(STORAGE_KEYS.PREVENTIVE_PLANS, JSON.stringify(filtrados));
+    }
+  } catch {
+    // Ignorar error de cuota
   }
 
   return true;

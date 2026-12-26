@@ -872,7 +872,7 @@ export const computeTreasurySnapshotV3 = (
       const monedaDest = String(m.monedaDestino || ctaDest.moneda || monedaOrig).toUpperCase();
       const esMultimoneda = monedaOrig !== monedaDest;
 
-      let montoDestCents = 0;
+      let montoDestCents;
       if (esMultimoneda) {
         const tieneDestino =
           m.montoDestino !== undefined &&

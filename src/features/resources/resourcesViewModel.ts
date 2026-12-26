@@ -312,7 +312,7 @@ function hasManagementWriteAuthority(
 
 /**
  * Permisos RBAC alineados 100% con `firestore.rules` (líneas 953–975):
- * `kardexItems`, `inventory`, `suppliers` y `personnel` exigen `isManagementRole()`
+ * `kardexItems`, `suppliers` y `personnel` exigen `isManagementRole()`
  * (`CEO`, `DIRECTOR_OPERACIONES`, `COORDINADOR_SEDE`) para `create`, `update` y `delete`.
  */
 export function canUserManageKardex(
@@ -341,6 +341,50 @@ export function canUserDeleteResource(
   esCEO = false
 ): boolean {
   return hasManagementWriteAuthority(usuarioActivo, esCEO);
+}
+
+/**
+ * Fusiona la colección canónica `kardexItems` con documentos históricos de respaldo
+ * solo-lectura de `inventory`, priorizando siempre el documento presente en `kardexItems`
+ * por `id` y excluyendo semillas legacy descartadas (`rep-001`, `rep-002`, `rep-003`).
+ */
+export function mergeCanonicalKardexAndLegacyInventory(
+  kardexDocs: ReadonlyArray<Record<string, unknown>> = [],
+  legacyInventoryDocs: ReadonlyArray<Record<string, unknown>> = [],
+  excludedIds: ReadonlySet<string> = new Set(['rep-001', 'rep-002', 'rep-003'])
+): Array<Record<string, unknown>> {
+  const byId = new Map<string, Record<string, unknown>>();
+  const seenInnerIds = new Set<string>();
+
+  for (const raw of kardexDocs) {
+    if (!raw || typeof raw !== 'object') continue;
+    const docId = String(raw._firestoreId ?? raw.id ?? '').trim();
+    const innerId = String(raw.id ?? docId).trim();
+    if (!docId || excludedIds.has(docId) || (innerId && excludedIds.has(innerId))) {
+      continue;
+    }
+    byId.set(docId, { ...raw, id: docId, _firestoreId: docId });
+    if (innerId) seenInnerIds.add(innerId);
+  }
+
+  for (const raw of legacyInventoryDocs) {
+    if (!raw || typeof raw !== 'object') continue;
+    const docId = String(raw._firestoreId ?? raw.id ?? '').trim();
+    const innerId = String(raw.id ?? docId).trim();
+    if (
+      !docId ||
+      excludedIds.has(docId) ||
+      (innerId && excludedIds.has(innerId)) ||
+      byId.has(docId) ||
+      (innerId && (byId.has(innerId) || seenInnerIds.has(innerId)))
+    ) {
+      continue;
+    }
+    byId.set(docId, { ...raw, id: docId, _firestoreId: docId });
+    if (innerId) seenInnerIds.add(innerId);
+  }
+
+  return Array.from(byId.values());
 }
 
 /**

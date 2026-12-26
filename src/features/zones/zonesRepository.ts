@@ -43,43 +43,31 @@ export interface ZoneUpsertInput {
   areas: CmmsAreaRecord[];
 }
 
-function getDeletedWorkOrderIds(): Set<string> {
-  if (typeof localStorage === 'undefined') return new Set();
-  try {
-    const parsed = JSON.parse(
-      localStorage.getItem('igc_deleted_workorders_ids') || '[]'
-    );
-    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
-  } catch {
-    return new Set();
-  }
-}
-
 /**
  * Lee las órdenes de trabajo activas desde `workOrders` con respaldo a caché local
- * y filtro contra `igc_deleted_workorders_ids`.
+ * únicamente cuando la consulta remota no está disponible.
  */
 export async function fetchWorkOrdersForZones(): Promise<
   Array<Record<string, unknown>>
 > {
-  const deletedIds = getDeletedWorkOrderIds();
   const byId = new Map<string, Record<string, unknown>>();
+  let leyoNube = false;
 
   try {
     const snap = await getDocs(collection(db, 'workOrders'));
+    leyoNube = true;
     snap.forEach((docSnap) => {
       const data = (docSnap.data() ?? {}) as Record<string, unknown>;
       const docId = docSnap.id;
       const internalId =
         typeof data.id === 'string' && data.id.trim() ? data.id.trim() : docId;
-      if (deletedIds.has(docId) || deletedIds.has(internalId)) return;
       byId.set(docId, { ...data, id: internalId, _firestoreId: docId });
     });
   } catch {
     // Fallback silencioso a caché local si no hay red temporalmente
   }
 
-  if (byId.size === 0 && typeof localStorage !== 'undefined') {
+  if (!leyoNube && typeof localStorage !== 'undefined') {
     try {
       const cached = JSON.parse(
         localStorage.getItem('igc_workorders_cache') || '[]'
@@ -89,7 +77,7 @@ export async function fetchWorkOrdersForZones(): Promise<
           if (!item || typeof item !== 'object') continue;
           const record = item as Record<string, unknown>;
           const id = String(record.id ?? record._firestoreId ?? '').trim();
-          if (!id || deletedIds.has(id) || byId.has(id)) continue;
+          if (!id || byId.has(id)) continue;
           byId.set(id, record);
         }
       }

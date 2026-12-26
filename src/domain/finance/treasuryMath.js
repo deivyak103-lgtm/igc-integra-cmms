@@ -72,8 +72,8 @@ function scaleDecimalToSafeInt(input, scaleDigits) {
     throw new RangeError('El valor excede el rango de entero seguro (MAX_SAFE_INTEGER).');
   }
 
-  let wholeBig = 0n;
-  let firstDroppedDigit = 0;
+  let wholeBig;
+  let firstDroppedDigit;
 
   if (splitIdx >= digits.length) {
     const trailingZeros = '0'.repeat(splitIdx - digits.length);

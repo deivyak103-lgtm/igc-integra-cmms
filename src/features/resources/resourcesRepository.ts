@@ -9,6 +9,7 @@ import {
 import { getZones } from '../../services/assetsService';
 import { DEFAULT_CATALOGS, getMasterCatalogs } from '../../services/catalogsService';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import {
   calculateStockAdjustment,
   computeSingleItemValuationCents,
@@ -17,6 +18,7 @@ import {
   DEFAULT_SUPPLIER_SPECIALTIES,
   generateNextKardexSku,
   generateNextSupplierCode,
+  mergeCanonicalKardexAndLegacyInventory,
   type EnrichedKardexItem,
   type EnrichedStaffRecord,
   type EnrichedSupplierRecord,
@@ -33,13 +35,10 @@ const STORAGE_KEYS = {
   KARDEX_LOGS: 'igc_kardex_movements_v2',
   SUPPLIERS: 'igc_suppliers_directory_v2',
   PERSONNEL: 'igc_personnel_directory_v2',
-  WORK_ORDERS: 'igc_workorders_cache',
-  DELETED_KARDEX: 'igc_deleted_kardex_ids',
-  DELETED_SUPPLIERS: 'igc_deleted_suppliers_ids',
-  DELETED_PERSONNEL: 'igc_deleted_personnel_ids'
+  WORK_ORDERS: 'igc_workorders_cache'
 } as const;
 
-const LEGACY_SEED_KARDEX_IDS = ['rep-001', 'rep-002', 'rep-003'];
+const LEGACY_SEED_KARDEX_IDS = new Set(['rep-001', 'rep-002', 'rep-003']);
 const MAX_EMBEDDED_MOVEMENTS = 60;
 
 export interface ResourcesWorkspaceBundle {
@@ -137,39 +136,6 @@ function writeLocalJson(key: string, value: unknown): void {
   }
 }
 
-function readDeletedIdSet(key: string, extraExcluded: string[] = []): Set<string> {
-  const set = new Set<string>(extraExcluded);
-  if (typeof window === 'undefined') return set;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return set;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        const clean = String(item ?? '').trim();
-        if (clean) set.add(clean);
-      }
-    }
-  } catch {
-    // Ignorar
-  }
-  return set;
-}
-
-function markIdDeleted(key: string, id: string): void {
-  const current = readDeletedIdSet(key);
-  current.add(id);
-  writeLocalJson(key, Array.from(current));
-}
-
-function unmarkIdDeleted(key: string, id: string): void {
-  const current = readDeletedIdSet(key);
-  if (current.has(id)) {
-    current.delete(id);
-    writeLocalJson(key, Array.from(current));
-  }
-}
-
 function syncAllKardexLocalCaches(list: Array<Record<string, unknown>>): void {
   writeLocalJson(STORAGE_KEYS.KARDEX_V1, list);
   writeLocalJson(STORAGE_KEYS.KARDEX_V2, list);
@@ -177,46 +143,44 @@ function syncAllKardexLocalCaches(list: Array<Record<string, unknown>>): void {
 }
 
 async function fetchKardexItemsMerged(): Promise<Array<Record<string, unknown>>> {
-  const deletedSet = readDeletedIdSet(STORAGE_KEYS.DELETED_KARDEX, LEGACY_SEED_KARDEX_IDS);
-  const byId = new Map<string, Record<string, unknown>>();
-
   const [snapKdx, snapInv] = await Promise.all([
     getDocs(collection(db, 'kardexItems')).catch(() => null),
     getDocs(collection(db, 'inventory')).catch(() => null)
   ]);
 
-  if (snapKdx) {
-    snapKdx.forEach((d) => {
-      const data = (d.data() ?? {}) as Record<string, unknown>;
-      const docId = d.id;
-      const innerId = String(data.id ?? docId).trim();
-      if (!deletedSet.has(docId) && !deletedSet.has(innerId)) {
-        byId.set(docId, { ...data, id: docId, _firestoreId: docId });
-      }
-    });
+  if (snapKdx || snapInv) {
+    const kdxDocs: Array<Record<string, unknown>> = [];
+    const invDocs: Array<Record<string, unknown>> = [];
+
+    if (snapKdx) {
+      snapKdx.forEach((d) => {
+        kdxDocs.push({ ...(d.data() ?? {}), id: d.id, _firestoreId: d.id });
+      });
+    }
+    if (snapInv) {
+      snapInv.forEach((d) => {
+        invDocs.push({ ...(d.data() ?? {}), id: d.id, _firestoreId: d.id });
+      });
+    }
+
+    const list = mergeCanonicalKardexAndLegacyInventory(
+      kdxDocs,
+      invDocs,
+      LEGACY_SEED_KARDEX_IDS
+    );
+    syncAllKardexLocalCaches(list);
+    return list;
   }
 
-  if (snapInv) {
-    snapInv.forEach((d) => {
-      const data = (d.data() ?? {}) as Record<string, unknown>;
-      const docId = d.id;
-      const innerId = String(data.id ?? docId).trim();
-      if (!deletedSet.has(docId) && !deletedSet.has(innerId) && !byId.has(docId)) {
-        byId.set(docId, { ...data, id: docId, _firestoreId: docId });
-      }
-    });
-  }
-
-  if (!snapKdx && !snapInv) {
-    const fallback = [
-      ...readLocalArray(STORAGE_KEYS.KARDEX_V2),
-      ...readLocalArray(STORAGE_KEYS.KARDEX_V1)
-    ];
-    for (const item of fallback) {
-      const id = String(item.id ?? '').trim();
-      if (id && !deletedSet.has(id) && !byId.has(id)) {
-        byId.set(id, item);
-      }
+  const byId = new Map<string, Record<string, unknown>>();
+  const fallback = [
+    ...readLocalArray(STORAGE_KEYS.KARDEX_V2),
+    ...readLocalArray(STORAGE_KEYS.KARDEX_V1)
+  ];
+  for (const item of fallback) {
+    const id = String(item.id ?? '').trim();
+    if (id && !LEGACY_SEED_KARDEX_IDS.has(id) && !byId.has(id)) {
+      byId.set(id, item);
     }
   }
 
@@ -227,10 +191,8 @@ async function fetchKardexItemsMerged(): Promise<Array<Record<string, unknown>>>
 
 async function fetchCollectionWithCache(
   collectionName: 'suppliers' | 'personnel',
-  cacheKey: string,
-  deletedKey: string
+  cacheKey: string
 ): Promise<Array<Record<string, unknown>>> {
-  const deletedSet = readDeletedIdSet(deletedKey);
   const byId = new Map<string, Record<string, unknown>>();
 
   const snap = await getDocs(collection(db, collectionName)).catch(() => null);
@@ -238,15 +200,12 @@ async function fetchCollectionWithCache(
     snap.forEach((d) => {
       const data = (d.data() ?? {}) as Record<string, unknown>;
       const docId = d.id;
-      const innerId = String(data.id ?? docId).trim();
-      if (!deletedSet.has(docId) && !deletedSet.has(innerId)) {
-        byId.set(docId, { ...data, id: docId, _firestoreId: docId });
-      }
+      byId.set(docId, { ...data, id: docId, _firestoreId: docId });
     });
   } else {
     for (const item of readLocalArray(cacheKey)) {
       const id = String(item.id ?? '').trim();
-      if (id && !deletedSet.has(id) && !byId.has(id)) {
+      if (id && !byId.has(id)) {
         byId.set(id, item);
       }
     }
@@ -270,8 +229,8 @@ async function fetchWorkOrdersForKardexTrace(): Promise<Array<Record<string, unk
 }
 
 /**
- * Carga paralela tolerante de Kardex (`kardexItems` + `inventory`), Proveedores (`suppliers`)
- * y Capital Humano (`personnel`), respetando estrictamente la segregación de PII.
+ * Carga paralela tolerante de Kardex (`kardexItems` con respaldo solo-lectura de `inventory`),
+ * Proveedores (`suppliers`) y Capital Humano (`personnel`), respetando la segregación de PII.
  */
 export async function fetchResourcesWorkspaceBundle(
   sedesGlobalesFallback: Array<Record<string, unknown>> = []
@@ -279,16 +238,8 @@ export async function fetchResourcesWorkspaceBundle(
   const [kardexRaw, suppliersRaw, staffRaw, zonesRes, workOrdersRaw, catalogsRes] =
     await Promise.all([
       fetchKardexItemsMerged(),
-      fetchCollectionWithCache(
-        'suppliers',
-        STORAGE_KEYS.SUPPLIERS,
-        STORAGE_KEYS.DELETED_SUPPLIERS
-      ),
-      fetchCollectionWithCache(
-        'personnel',
-        STORAGE_KEYS.PERSONNEL,
-        STORAGE_KEYS.DELETED_PERSONNEL
-      ),
+      fetchCollectionWithCache('suppliers', STORAGE_KEYS.SUPPLIERS),
+      fetchCollectionWithCache('personnel', STORAGE_KEYS.PERSONNEL),
       getZones().catch(() => []),
       fetchWorkOrdersForKardexTrace(),
       getMasterCatalogs().catch(() => null)
@@ -339,8 +290,8 @@ function safeRoundMoneyUsd(value: unknown): number {
 }
 
 /**
- * Crea o actualiza un ítem del Kardex sincronizando `kardexItems` e `inventory`
- * para mantener 100% compatibilidad con el consumo de repuestos en `MOD_4_OTS`.
+ * Crea o actualiza un ítem del Kardex persistiendo exclusivamente en `kardexItems`
+ * (migración progresiva segura si el ítem provenía de históricos en `inventory`).
  */
 export async function saveKardexItemRecord(
   input: SaveKardexItemInput,
@@ -388,12 +339,8 @@ export async function saveKardexItemRecord(
     updatedAt: nowIso
   };
 
-  await Promise.all([
-    setDoc(doc(db, 'kardexItems', id), mergedDoc, { merge: true }),
-    setDoc(doc(db, 'inventory', id), mergedDoc, { merge: true })
-  ]);
+  await setDoc(doc(db, 'kardexItems', id), mergedDoc, { merge: true });
 
-  unmarkIdDeleted(STORAGE_KEYS.DELETED_KARDEX, id);
   const updatedList = [
     mergedDoc,
     ...currentItems.filter((item) => String(item.id || '') !== id)
@@ -466,10 +413,7 @@ export async function applyKardexMovementRecord(
     updatedAt: nowIso
   };
 
-  await Promise.all([
-    setDoc(doc(db, 'kardexItems', item.id), updatedDoc, { merge: true }),
-    setDoc(doc(db, 'inventory', item.id), updatedDoc, { merge: true })
-  ]);
+  await setDoc(doc(db, 'kardexItems', item.id), updatedDoc, { merge: true });
 
   const updatedList = currentItems.map((raw) =>
     String(raw.id || '') === item.id ? updatedDoc : raw
@@ -505,12 +449,12 @@ export async function deleteKardexItemRecord(
   currentItems: Array<Record<string, unknown>> = [],
   usuarioActivo?: ResourcesUserSessionLike | null
 ): Promise<void> {
-  await Promise.all([
-    deleteDoc(doc(db, 'kardexItems', item.id)),
-    deleteDoc(doc(db, 'inventory', item.id))
-  ]);
+  try {
+    await deleteDoc(doc(db, 'kardexItems', item.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'el ítem del Kardex');
+  }
 
-  markIdDeleted(STORAGE_KEYS.DELETED_KARDEX, item.id);
   const nextList = currentItems.filter((raw) => String(raw.id || '') !== item.id);
   syncAllKardexLocalCaches(nextList);
 
@@ -527,7 +471,7 @@ export async function deleteKardexItemRecord(
       2
     )} · Motivo: ${String(motivo || 'Depuración autorizada').trim()}`,
     usuario: usuarioActivo || null
-  });
+  }).catch(() => null);
 }
 
 export async function saveSupplierRecord(
@@ -572,7 +516,6 @@ export async function saveSupplierRecord(
   };
 
   await setDoc(doc(db, 'suppliers', id), mergedDoc, { merge: true });
-  unmarkIdDeleted(STORAGE_KEYS.DELETED_SUPPLIERS, id);
 
   const nextList = [
     mergedDoc,
@@ -589,9 +532,12 @@ export async function deleteSupplierRecord(
   currentSuppliers: Array<Record<string, unknown>> = [],
   usuarioActivo?: ResourcesUserSessionLike | null
 ): Promise<void> {
-  await deleteDoc(doc(db, 'suppliers', supplier.id));
+  try {
+    await deleteDoc(doc(db, 'suppliers', supplier.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'el proveedor homologado');
+  }
 
-  markIdDeleted(STORAGE_KEYS.DELETED_SUPPLIERS, supplier.id);
   const nextList = currentSuppliers.filter((s) => String(s.id || '') !== supplier.id);
   writeLocalJson(STORAGE_KEYS.SUPPLIERS, nextList);
 
@@ -608,7 +554,7 @@ export async function deleteSupplierRecord(
       motivo || 'Depuración autorizada'
     ).trim()}`,
     usuario: usuarioActivo || null
-  });
+  }).catch(() => null);
 }
 
 export async function saveStaffRecord(
@@ -654,7 +600,6 @@ export async function saveStaffRecord(
   };
 
   await setDoc(doc(db, 'personnel', id), mergedDoc, { merge: true });
-  unmarkIdDeleted(STORAGE_KEYS.DELETED_PERSONNEL, id);
 
   const nextList = [
     mergedDoc,
@@ -671,9 +616,12 @@ export async function deleteStaffRecord(
   currentStaff: Array<Record<string, unknown>> = [],
   usuarioActivo?: ResourcesUserSessionLike | null
 ): Promise<void> {
-  await deleteDoc(doc(db, 'personnel', staffMember.id));
+  try {
+    await deleteDoc(doc(db, 'personnel', staffMember.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'la ficha de colaborador');
+  }
 
-  markIdDeleted(STORAGE_KEYS.DELETED_PERSONNEL, staffMember.id);
   const nextList = currentStaff.filter((p) => String(p.id || '') !== staffMember.id);
   writeLocalJson(STORAGE_KEYS.PERSONNEL, nextList);
 
@@ -690,5 +638,5 @@ export async function deleteStaffRecord(
       motivo || 'Depuración autorizada'
     ).trim()}`,
     usuario: usuarioActivo || null
-  });
+  }).catch(() => null);
 }

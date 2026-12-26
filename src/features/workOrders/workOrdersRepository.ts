@@ -19,6 +19,7 @@ import {
 } from '../../services/financeService';
 import { getWorkOrders } from '../../services/maintenanceService';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import {
   WORK_ORDER_PRIORITY_META,
   WORK_ORDER_STATUS_META,
@@ -33,7 +34,6 @@ import {
 } from './workOrdersViewModel';
 
 const WORK_ORDERS_CACHE_KEY = 'igc_workorders_cache';
-const DELETED_WORK_ORDERS_KEY = 'igc_deleted_workorders_ids';
 const KARDEX_V1_KEY = 'igc_kardex_inventory';
 const KARDEX_V2_KEY = 'igc_kardex_inventory_v2';
 
@@ -91,32 +91,6 @@ export interface ConsumePartInput {
   cantidad: number;
 }
 
-function readDeletedIds(): Set<string> {
-  if (typeof localStorage === 'undefined') return new Set();
-  try {
-    const arr = JSON.parse(localStorage.getItem(DELETED_WORK_ORDERS_KEY) || '[]');
-    return new Set(Array.isArray(arr) ? arr.map(String) : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function appendDeletedIds(ids: Array<string | null | undefined>): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const current = readDeletedIds();
-    for (const id of ids) {
-      if (id && String(id).trim()) current.add(String(id).trim());
-    }
-    localStorage.setItem(
-      DELETED_WORK_ORDERS_KEY,
-      JSON.stringify(Array.from(current))
-    );
-  } catch {
-    // Ignorar error de storage
-  }
-}
-
 function readLocalWorkOrdersCache(): Array<Record<string, unknown>> {
   if (typeof localStorage === 'undefined') return [];
   try {
@@ -141,45 +115,32 @@ function writeLocalWorkOrdersCache(list: Array<Record<string, unknown>>): void {
 }
 
 async function fetchActiveWorkOrders(): Promise<Array<Record<string, unknown>>> {
-  const deletedIds = readDeletedIds();
   const byId = new Map<string, Record<string, unknown>>();
+  let leyoNube = false;
 
   try {
     const snap = await getDocs(collection(db, 'workOrders'));
+    leyoNube = true;
     snap.forEach((d) => {
       const data = (d.data() ?? {}) as Record<string, unknown>;
-      const folio = typeof data.folio === 'string' ? data.folio.trim() : '';
-      const internalId =
-        typeof data.id === 'string' && data.id.trim() ? data.id.trim() : d.id;
-      if (
-        deletedIds.has(d.id) ||
-        deletedIds.has(internalId) ||
-        (folio && deletedIds.has(`FOLIO_${folio}`))
-      ) {
-        return;
-      }
       byId.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
     });
   } catch {
     // Fallback a servicio local
   }
 
-  const localFallback = await getWorkOrders().catch(() => readLocalWorkOrdersCache());
-  if (Array.isArray(localFallback)) {
-    for (const item of localFallback) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const id = String(rec.id ?? rec._firestoreId ?? '').trim();
-      const folio = typeof rec.folio === 'string' ? rec.folio.trim() : '';
-      if (
-        !id ||
-        byId.has(id) ||
-        deletedIds.has(id) ||
-        (folio && deletedIds.has(`FOLIO_${folio}`))
-      ) {
-        continue;
+  if (!leyoNube) {
+    const localFallback = await getWorkOrders().catch(() => readLocalWorkOrdersCache());
+    if (Array.isArray(localFallback)) {
+      for (const item of localFallback) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const id = String(rec.id ?? rec._firestoreId ?? '').trim();
+        if (!id || byId.has(id)) {
+          continue;
+        }
+        byId.set(id, { ...rec, id });
       }
-      byId.set(id, { ...rec, id });
     }
   }
 
@@ -493,7 +454,7 @@ export async function updateWorkOrderExecution(
 }
 
 /**
- * Imputa un repuesto a la OT y descuenta stock en Kardex (`kardexItems` / `inventory`)
+ * Imputa un repuesto a la OT y descuenta stock en la fuente canónica `kardexItems`
  * sin doble descuento (`kardexDeducted`) y respetando permisos RBAC de `firestore.rules`.
  */
 export async function consumePartOnWorkOrder(
@@ -544,14 +505,9 @@ export async function consumePartOnWorkOrder(
       updatedAt: nowIso
     };
 
-    await Promise.all([
-      setDoc(doc(db, 'kardexItems', matchedKardex.id), updatedKardexDoc, {
-        merge: true
-      }),
-      setDoc(doc(db, 'inventory', matchedKardex.id), updatedKardexDoc, {
-        merge: true
-      })
-    ]);
+    await setDoc(doc(db, 'kardexItems', matchedKardex.id), updatedKardexDoc, {
+      merge: true
+    });
     kardexDeducted = true;
 
     if (typeof localStorage !== 'undefined') {
@@ -615,7 +571,11 @@ export async function deleteWorkOrderRecord(
   usuarioActivo?: Record<string, unknown> | null,
   registrarAuditoriaFn?: ((payload: Record<string, unknown>) => Promise<unknown>) | null
 ): Promise<void> {
-  appendDeletedIds([ot.id, ot.folio ? `FOLIO_${ot.folio}` : null]);
+  try {
+    await deleteDoc(doc(db, 'workOrders', ot.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'la orden de trabajo');
+  }
 
   const cached = readLocalWorkOrdersCache().filter(
     (x) =>
@@ -623,8 +583,6 @@ export async function deleteWorkOrderRecord(
       String(x.folio ?? '').toUpperCase() !== ot.folio.toUpperCase()
   );
   writeLocalWorkOrdersCache(cached);
-
-  await deleteDoc(doc(db, 'workOrders', ot.id));
 
   const auditFn: (payload: Record<string, unknown>) => Promise<unknown> =
     registrarAuditoriaFn ||

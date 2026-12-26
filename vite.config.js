@@ -10,5 +10,30 @@ export default defineConfig({
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
     }
+  },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 30
+            },
+            {
+              name: 'vendor-firebase',
+              test: /[\\/]node_modules[\\/](firebase|@firebase)[\\/]/,
+              priority: 25
+            },
+            {
+              name: 'vendor-ui',
+              test: /[\\/]node_modules[\\/](@radix-ui|cmdk|sonner|lucide-react|qrcode\.react)[\\/]/,
+              priority: 20
+            }
+          ]
+        }
+      }
+    }
   }
 });

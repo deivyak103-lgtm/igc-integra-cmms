@@ -516,33 +516,27 @@ export default function MobileFieldApp({
       );
       setSedesRaiz(principales);
 
-      let idsBorrados = new Set();
-      try {
-        const arrDel = JSON.parse(localStorage.getItem('igc_deleted_workorders_ids') || '[]');
-        if (Array.isArray(arrDel)) idsBorrados = new Set(arrDel);
-      } catch {
-        // Ignorar
-      }
-
       const mapaOTs = new Map();
+      let leyoNubeOTs = false;
       try {
         const snap = await getDocs(collection(db, 'workOrders'));
+        leyoNubeOTs = true;
         snap.forEach((d) => {
-          if (!idsBorrados.has(d.id)) {
-            mapaOTs.set(d.id, { id: d.id, ...d.data() });
-          }
+          mapaOTs.set(d.id, { id: d.id, ...d.data() });
         });
       } catch {
         // Respaldo local
       }
 
-      const locales = JSON.parse(localStorage.getItem('igc_workorders_cache') || '[]');
-      if (Array.isArray(locales)) {
-        locales.forEach((loc) => {
-          if (loc && loc.id && !idsBorrados.has(loc.id) && !mapaOTs.has(loc.id)) {
-            mapaOTs.set(loc.id, loc);
-          }
-        });
+      if (!leyoNubeOTs) {
+        const locales = JSON.parse(localStorage.getItem('igc_workorders_cache') || '[]');
+        if (Array.isArray(locales)) {
+          locales.forEach((loc) => {
+            if (loc && loc.id && !mapaOTs.has(loc.id)) {
+              mapaOTs.set(loc.id, loc);
+            }
+          });
+        }
       }
 
       const listaOTs = Array.from(mapaOTs.values());

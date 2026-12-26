@@ -7,6 +7,7 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import CorporateLogo from '../../components/CorporateLogo';
+import { CEO_MASTER_EMAILS } from '../../shared/lib/permissions';
 import {
   ShieldCheck,
   Lock,
@@ -28,11 +29,6 @@ import {
   Smartphone,
   KeyRound
 } from 'lucide-react';
-
-export const CEO_MASTER_EMAILS = [
-  'deivy.melendez@igcintegra.com',
-  'admin@igcintegra.com'
-];
 
 const ESPECIALIDADES_INICIALES = [
   'Ingeniería Hospitalaria (NFPA 99)',

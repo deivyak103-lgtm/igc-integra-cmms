@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import {
   getAuth,
@@ -31,6 +31,7 @@ import {
   XCircle
 } from 'lucide-react';
 import { auth, db } from '../../config/firebase';
+import { generateEntityId } from '../../domain/finance/treasuryMath.js';
 import { syncUserToInternalDirectory } from '../../shared/lib/directorySync';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
 import { ROLES_SISTEMA } from '../../shared/lib/permissions';
@@ -640,10 +641,9 @@ export default function CeoControlModal({
     setCreandoUsuarioDirecto(true);
     let secondaryApp = null;
     let secondaryInicializadaAqui = false;
-    let uidCreadoEnAuth = null;
 
     try {
-      const secondaryAppName = 'igcSecondaryAdminCreator_' + Date.now();
+      const secondaryAppName = generateEntityId('igcSecAdmin');
       const existingSecondary = getApps().find((a) => a.name === secondaryAppName);
       if (existingSecondary) {
         secondaryApp = existingSecondary;
@@ -658,7 +658,7 @@ export default function CeoControlModal({
         emailLimpio,
         datosUsuario.passwordTemporal
       );
-      uidCreadoEnAuth = credNuevo.user.uid;
+      const uidCreadoEnAuth = credNuevo.user.uid;
       await signOut(secondaryAuth);
 
       const ahoraISO = new Date().toISOString();
