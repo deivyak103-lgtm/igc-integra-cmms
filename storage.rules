@@ -30,9 +30,7 @@ service firebase.storage {
 
     // Catch-all Zero-Trust: denegar todo lo demás por defecto (incluye escrituras > 5 MB o tipos no permitidos)
     match /{allPaths=**} {
-      allow read: if isAuthenticated();
-      allow create, update: if isAuthenticated() && isAllowedAttachment();
-      allow delete: if false;
+      allow read, write: if false;
     }
   }
 }

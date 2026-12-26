@@ -64,7 +64,7 @@ describe('treasuryMath — Aritmética financiera exacta (centavos + BigInt)', (
 
   describe('toRate4d, toUsdCents, toVesCents & calcPctOfCents', () => {
     it('escala tasas BCV a 4 decimales exactos y rechaza tasas <= 0', () => {
-      expect(toRate4d(45.5)).toBe(455000);
+      expect(toRate4d(52.5)).toBe(525000);
       expect(toRate4d('64.12345')).toBe(641235);
       expect(() => toRate4d(0)).toThrow(RangeError);
       expect(() => toRate4d(-36.5)).toThrow(RangeError);

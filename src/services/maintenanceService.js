@@ -401,30 +401,6 @@ export const deletePreventivePlan = async (id) => {
   return true;
 };
 
-export const clearAllPreventivePlansToZero = async () => {
-  const actuales = await getPreventivePlans();
-  const ids = actuales.map((p) => p.id);
-  agregarPlanesEliminados([
-    ...ids,
-    'plan-mp-nfpa99-vacio',
-    'plan-mp-hvac-quirofano',
-    'plan-mp-chiller-horas',
-    'plan-mp-001',
-    'plan-mp-002',
-    'plan-mp-003'
-  ]);
-  localStorage.setItem(STORAGE_KEYS.PREVENTIVE_PLANS, JSON.stringify([]));
-
-  for (const idBorrar of ids) {
-    try {
-      await deleteDoc(doc(db, 'preventivePlans', idBorrar)).catch(() => {});
-    } catch {
-      // Ignorar
-    }
-  }
-  return true;
-};
-
 // ============================================================================
 // 5. VINCULACIÓN MÚLTIPLE BIDIRECCIONAL (LIGAR / DESLIGAR A EQUIPOS Y ÁREAS)
 // ============================================================================
@@ -674,7 +650,6 @@ export default {
   actualizarPlanPreventivo,
   deletePreventivePlan,
   eliminarPlanPreventivo,
-  clearAllPreventivePlansToZero,
   linkPlanToTargets,
   ligarPlanAEquiposYZonas,
   executePreventivePlanCycle,

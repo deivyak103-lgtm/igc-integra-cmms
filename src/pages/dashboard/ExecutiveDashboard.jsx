@@ -83,7 +83,7 @@ export default function ExecutiveDashboard({
 
   // Control de Tasa BCV Referencial
   const [editandoTasa, setEditandoTasa] = useState(false);
-  const [nuevaTasaBCV, setNuevaTasaBCV] = useState(45.5);
+  const [nuevaTasaBCV, setNuevaTasaBCV] = useState('');
 
   // Modal Unificado de Ingreso / Egreso con Selector de Cuentas Reales (Custodia, Digital o Banco Bs)
   const [modalMovimiento, setModalMovimiento] = useState({
@@ -190,7 +190,8 @@ export default function ExecutiveDashboard({
       setTesoreria(dataTesoreria);
       setNuevaBaseMinimaUSD(Number(dataTesoreria?.cajaPrincipalUSD?.baseMinimaUSD ?? 4000));
       setNuevoSaldoCajaUSD(Number(dataTesoreria?.cajaPrincipalUSD?.saldoTotalUSD ?? 0));
-      setNuevaTasaBCV(Number(dataTesoreria?.tasaBCV ?? 45.5));
+      const tasaCargada = Number(dataTesoreria?.tasaBCV);
+      setNuevaTasaBCV(Number.isFinite(tasaCargada) && tasaCargada > 0 ? String(tasaCargada) : '');
 
       setPresupuestos(Array.isArray(listaPresupuestos) ? listaPresupuestos : []);
       setTransacciones(Array.isArray(listaTransacciones) ? listaTransacciones : []);
@@ -410,8 +411,10 @@ export default function ExecutiveDashboard({
     0
   );
 
-  const tasaCambio = Number(tesoreria?.tasaBCV || 45.5);
-  const equivalenteBancosBsEnUSD = tasaCambio > 0 ? totalBancosNacionalesBs / tasaCambio : 0;
+  const tasaRaw = Number(tesoreria?.tasaBCV);
+  const tasaCambio = Number.isFinite(tasaRaw) && tasaRaw > 0 ? tasaRaw : null;
+  const equivalenteBancosBsEnUSD =
+    tasaCambio !== null ? totalBancosNacionalesBs / tasaCambio : 0;
 
   // Liquidez Total Consolidada = Suma única de las 3 fuentes reales (Custodia + Digital + Bancos Bs)
   const liquidezCorporativaTotalUSD = Number(
@@ -512,14 +515,20 @@ export default function ExecutiveDashboard({
   };
 
   const guardarNuevaTasaBCV = async () => {
+    const tasaValidada = Number(nuevaTasaBCV);
+    if (!Number.isFinite(tasaValidada) || tasaValidada <= 0) {
+      toast.error('Ingresa una tasa BCV válida mayor a 0.');
+      return;
+    }
     const actualizado = {
       ...tesoreria,
-      tasaBCV: Number(nuevaTasaBCV) || 45.5
+      tasaBCV: tasaValidada
     };
     const guardado = await saveTreasuryData(actualizado);
     setTesoreria(guardado);
+    setNuevaTasaBCV(String(tasaValidada));
     setEditandoTasa(false);
-    mostrarAlerta(`Tasa referencial actualizada a Bs. ${actualizado.tasaBCV} / USD.`);
+    mostrarAlerta(`Tasa referencial actualizada a Bs. ${tasaValidada.toFixed(2)} / USD.`);
   };
 
   // Ejecutar Ingreso o Egreso eligiendo Cuenta/Custodia + Factura Opcional
@@ -527,7 +536,16 @@ export default function ExecutiveDashboard({
     e.preventDefault();
     const montoNum = Number(modalMovimiento.monto);
     if (!montoNum || montoNum <= 0 || !modalMovimiento.concepto.trim()) {
-      alert('Ingresa un monto válido mayor a 0 y el concepto detallado.');
+      toast.error('Ingresa un monto válido mayor a 0 y el concepto detallado.');
+      return;
+    }
+    if (
+      (modalMovimiento.moneda === 'BS' || modalMovimiento.origenTipo === 'BANCO_BS') &&
+      tasaCambio === null
+    ) {
+      toast.error(
+        'Configura primero una tasa BCV válida mayor a 0 antes de registrar operaciones en Bolívares.'
+      );
       return;
     }
 
@@ -916,6 +934,16 @@ export default function ExecutiveDashboard({
   const guardarGastoOperativoSede = async (e) => {
     e.preventDefault();
     if (!formGasto.concepto.trim() || !formGasto.montoOriginal) return;
+    if (
+      (formGasto.moneda === 'BS' ||
+        (formGasto.tipo === 'EGRESO' && formGasto.origenTipoCuenta === 'BANCO_BS')) &&
+      tasaCambio === null
+    ) {
+      toast.error(
+        'Configura primero una tasa BCV válida mayor a 0 antes de registrar gastos en Bolívares.'
+      );
+      return;
+    }
 
     const otObj = ordenesTrabajo.find((o) => o.id === formGasto.otId);
 
@@ -1515,7 +1543,13 @@ export default function ExecutiveDashboard({
                 style={{ cursor: 'pointer', fontSize: '12px' }}
                 title="Clic para actualizar tasa BCV"
               >
-                Tasa BCV: <strong>Bs. {tasaCambio.toFixed(2)} / USD</strong> ✎
+                Tasa BCV:{' '}
+                <strong>
+                  {tasaCambio !== null
+                    ? `Bs. ${tasaCambio.toFixed(2)} / USD`
+                    : 'Sin configurar'}
+                </strong>{' '}
+                ✎
               </div>
             )}
           </div>
@@ -2323,7 +2357,11 @@ export default function ExecutiveDashboard({
                     })}
                   </strong>{' '}
                   (Equivalente a tasa BCV:{' '}
-                  <strong>${equivalenteBancosBsEnUSD.toFixed(2)} USD</strong>)
+                  <strong>
+                    {tasaCambio !== null
+                      ? `$${equivalenteBancosBsEnUSD.toFixed(2)} USD`
+                      : 'Sin tasa BCV'}
+                  </strong>)
                 </span>
               </div>
             </div>
@@ -2370,7 +2408,7 @@ export default function ExecutiveDashboard({
               <tbody>
                 {(tesoreria.bancosNacionalesBs || []).map((bco) => {
                   const eqUSD =
-                    tasaCambio > 0 ? Number(bco.saldoActualBs || 0) / tasaCambio : 0;
+                    tasaCambio !== null ? Number(bco.saldoActualBs || 0) / tasaCambio : 0;
                   return (
                     <tr key={bco.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
                       <td style={tdStyle}>
@@ -2761,7 +2799,8 @@ export default function ExecutiveDashboard({
             >
               <div>
                 <div style={{ fontSize: '10.5px', opacity: 0.9, fontWeight: '800' }}>
-                  TRAZABILIDAD CONTABLE MULTI-CUENTA • TASA BCV: Bs. {tasaCambio.toFixed(2)}/USD
+                  TRAZABILIDAD CONTABLE MULTI-CUENTA • TASA BCV:{' '}
+                  {tasaCambio !== null ? `Bs. ${tasaCambio.toFixed(2)}/USD` : 'SIN CONFIGURAR'}
                 </div>
                 <h3 style={{ margin: '2px 0 0 0', fontSize: '16px', fontWeight: '800' }}>
                   {modalMovimiento.tipoMovimiento === 'INGRESO'

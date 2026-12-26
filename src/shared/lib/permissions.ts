@@ -308,8 +308,9 @@ export function canAccessModule(
     return mod.visibleContadora || mod.id === 'MOD_2_ZONAS' || mod.id === 'MOD_8_RECURSOS';
   }
 
-  if (rol === 'AUDITOR_CLIENTE') {
-    return !mod.soloFinanzas && mod.id !== 'MOD_8_RECURSOS';
+  if (rol === 'AUDITOR_CLIENTE' || permissions.isAuditorCliente) {
+    // Bloqueado hasta Sprint 6B (normalización de sedeId y consultas filtradas en servidor)
+    return false;
   }
 
   if (rol === 'ESPECIALISTA' || rol === 'TECNICO_CAMPO') {
@@ -322,7 +323,7 @@ export function canAccessModule(
 export function getAllowedDesktopModules(
   permissions: ResolvedPermissions
 ): DesktopModuleMeta[] {
-  if (!permissions.isApproved) return [];
+  if (!permissions.isApproved || permissions.isAuditorCliente) return [];
   return DESKTOP_MODULES_CONFIG.filter((m) => canAccessModule(m.id, permissions));
 }
 

@@ -3,15 +3,84 @@
 // IGC INTEGRA, C.A. (RIF: J-507899632) • Normas NFPA 99 / COVENIN / ASHRAE 170
 // ============================================================================
 
-const GEMINI_API_KEY =
-  (typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    import.meta.env.VITE_GEMINI_API_KEY) ||
-  localStorage.getItem('igc_gemini_api_key') ||
-  '';
-
 const GEMINI_ENDPOINT =
   'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const GEMINI_TIMEOUT_MS = 20000;
+
+export function resolveGeminiApiKey() {
+  const envKey =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_GEMINI_API_KEY === 'string'
+      ? import.meta.env.VITE_GEMINI_API_KEY.trim()
+      : '';
+  if (envKey) {
+    return envKey;
+  }
+
+  try {
+    if (typeof globalThis.localStorage !== 'undefined') {
+      return String(globalThis.localStorage.getItem('igc_gemini_api_key') || '').trim();
+    }
+  } catch {
+    // Ignorar entornos sin acceso a localStorage
+  }
+
+  return '';
+}
+
+function parseGeminiJsonSafe(rawText) {
+  if (typeof rawText !== 'string') return null;
+  let cleaned = rawText.trim();
+  if (!cleaned) return null;
+
+  if (cleaned.startsWith('```')) {
+    const firstNewline = cleaned.indexOf('\n');
+    const closingFence = cleaned.lastIndexOf('```');
+    if (firstNewline !== -1 && closingFence > firstNewline) {
+      cleaned = cleaned.slice(firstNewline + 1, closingFence).trim();
+    }
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+async function requestGeminiJson(prompt, apiKey, temperature = 0.25) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(GEMINI_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature,
+          responseMimeType: 'application/json'
+        }
+      })
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = await res.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return parseGeminiJsonSafe(rawText);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 /**
  * Analiza inteligentemente el Equipo (Tipo, Marca, Clasificación, Especificaciones)
@@ -25,15 +94,16 @@ export const generateTechnicalDiagnosis = async ({
   equipoEspecificaciones = '',
   fallaReportada = '',
   tipoMantenimiento = 'Correctivo Emergencia'
-}) => {
+} = {}) => {
   const textoEquipo = `${equipoNombre} ${equipoClasificacion} ${equipoMarcaModelo}`.toLowerCase();
   const textoFalla = `${fallaReportada}`.toLowerCase();
+  const apiKey = resolveGeminiApiKey();
 
   // 1. Intento de consulta en vivo a Google Gemini 2.5 Flash si existe API Key configurada
-  if (GEMINI_API_KEY && GEMINI_API_KEY.trim().length > 15) {
+  if (apiKey && apiKey.length > 15) {
     try {
       const prompt = `Actúa como Director de Ingeniería Hospitalaria y Electromedicina de IGC INTEGRA, C.A. (RIF: J-507899632).
-Analiza el siguiente caso técnico real y responde en formato JSON estricto sin bloques markdown:
+Analiza el siguiente caso técnico real y responde exclusivamente con un objeto JSON válido:
 - Equipo: ${equipoNombre} (${equipoMarcaModelo})
 - Clasificación: ${equipoClasificacion}
 - Especificaciones: ${equipoEspecificaciones}
@@ -49,25 +119,38 @@ Devuelve un objeto JSON con estas claves exactas:
   "actividadesChecklist": ["Tarea técnica 1", "Tarea técnica 2", "Tarea técnica 3", "Tarea técnica 4", "Tarea técnica 5"]
 }`;
 
-      const res = await fetch(`${GEMINI_ENDPOINT}?key=${GEMINI_API_KEY.trim()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.25 }
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]);
-          if (parsed.diagnosticoCausaRaiz && parsed.protocoloIntervencion) {
-            return formatearRespuestaDiagnostico(parsed, equipoNombre, fallaReportada);
-          }
-        }
+      const parsed = await requestGeminiJson(prompt, apiKey, 0.25);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        typeof parsed.diagnosticoCausaRaiz === 'string' &&
+        parsed.diagnosticoCausaRaiz.trim() &&
+        typeof parsed.protocoloIntervencion === 'string' &&
+        parsed.protocoloIntervencion.trim()
+      ) {
+        const checklistNormalizado = Array.isArray(parsed.actividadesChecklist)
+          ? parsed.actividadesChecklist
+              .map((item) => String(item ?? '').trim())
+              .filter(Boolean)
+          : [];
+        return formatearRespuestaDiagnostico(
+          {
+            diagnosticoCausaRaiz: parsed.diagnosticoCausaRaiz.trim(),
+            protocoloIntervencion: parsed.protocoloIntervencion.trim(),
+            normativaAplicable:
+              typeof parsed.normativaAplicable === 'string' && parsed.normativaAplicable.trim()
+                ? parsed.normativaAplicable.trim()
+                : 'Norma NFPA 99 / COVENIN',
+            seguridadLOTO:
+              typeof parsed.seguridadLOTO === 'string' && parsed.seguridadLOTO.trim()
+                ? parsed.seguridadLOTO.trim()
+                : 'Bloqueo LOTO y EPP reglamentario',
+            actividadesChecklist: checklistNormalizado
+          },
+          equipoNombre,
+          fallaReportada
+        );
       }
     } catch (err) {
       console.warn('Usando motor experto local NFPA 99 / COVENIN por latencia de red:', err);
@@ -90,11 +173,9 @@ Devuelve un objeto JSON con estas claves exactas:
 
 function construirDiagnosticoContextualExperto({
   equipoNombre,
-  equipoMarcaModelo,
   textoEquipo,
   textoFalla,
-  fallaReportada,
-  tipoMantenimiento
+  fallaReportada
 }) {
   const nombreActivo = equipoNombre || 'Activo Hospitalario';
   const fallaDesc = fallaReportada || 'Inspección y restablecimiento de parámetros nominales';
@@ -284,7 +365,7 @@ export const generatePreventiveChecklist = async ({
   nombrePlan = '',
   especialidad = '',
   frecuencia = 'Mensual'
-}) => {
+} = {}) => {
   const resultado = await generateTechnicalDiagnosis({
     equipoNombre: nombrePlan || especialidad,
     equipoClasificacion: especialidad,
@@ -294,21 +375,24 @@ export const generatePreventiveChecklist = async ({
   return resultado;
 };
 
-export const generateAPUBudgetItems = async ({
+function buildLocalFallbackAPUBudgetItems({
   descripcionProyecto = '',
   sedeNombre = ''
-}) => {
+} = {}) {
+  const desc = String(descripcionProyecto || 'Intervención de Ingeniería').trim();
+  const sedeSuffix = String(sedeNombre || '').trim() ? ` (${String(sedeNombre).trim()})` : '';
+
   return [
     {
       codigo: 'IGC-APU-01',
-      descripcion: `Levantamiento técnico, diagnóstico instrumental y protocolo de seguridad NFPA 99 para: ${descripcionProyecto} (${sedeNombre})`,
+      descripcion: `Levantamiento técnico, diagnóstico instrumental y protocolo de seguridad NFPA 99 para: ${desc}${sedeSuffix}`,
       unidad: 'SERV',
       cantidad: 1,
       precioUnitarioUSD: 185.0
     },
     {
       codigo: 'IGC-APU-02',
-      descripcion: `Suministro de consumibles técnicos, kits de sellos/filtros e intervención electromecánica especializada en: ${descripcionProyecto}`,
+      descripcion: `Suministro de consumibles técnicos, kits de sellos/filtros e intervención electromecánica especializada en: ${desc}`,
       unidad: 'UND',
       cantidad: 1,
       precioUnitarioUSD: 420.0
@@ -322,9 +406,95 @@ export const generateAPUBudgetItems = async ({
       precioUnitarioUSD: 140.0
     }
   ];
+}
+
+function normalizeValidatedApuItems(candidate) {
+  const rawArray = Array.isArray(candidate)
+    ? candidate
+    : Array.isArray(candidate?.items)
+    ? candidate.items
+    : Array.isArray(candidate?.partidas)
+    ? candidate.partidas
+    : null;
+
+  if (!Array.isArray(rawArray) || rawArray.length === 0 || rawArray.length > 50) {
+    return null;
+  }
+
+  const normalized = [];
+  for (let i = 0; i < rawArray.length; i += 1) {
+    const item = rawArray[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return null;
+    }
+
+    const descripcion = typeof item.descripcion === 'string' ? item.descripcion.trim() : '';
+    const cantidadNum = Number(item.cantidad ?? 1);
+    const precioNum = Number(item.precioUnitarioUSD);
+
+    if (
+      !descripcion ||
+      !Number.isFinite(cantidadNum) ||
+      cantidadNum <= 0 ||
+      !Number.isFinite(precioNum) ||
+      precioNum < 0
+    ) {
+      return null;
+    }
+
+    const codigoRaw = typeof item.codigo === 'string' ? item.codigo.trim().toUpperCase() : '';
+    const unidadRaw = typeof item.unidad === 'string' ? item.unidad.trim().toUpperCase() : '';
+
+    normalized.push({
+      codigo: codigoRaw || `IGC-APU-${String(i + 1).padStart(2, '0')}`,
+      descripcion,
+      unidad: unidadRaw || 'UND',
+      cantidad: Number(cantidadNum.toFixed(2)),
+      precioUnitarioUSD: Number(precioNum.toFixed(2))
+    });
+  }
+
+  return normalized.length > 0 ? normalized : null;
+}
+
+export const generateAPUBudgetItems = async ({
+  descripcionProyecto = '',
+  sedeNombre = ''
+} = {}) => {
+  const apiKey = resolveGeminiApiKey();
+
+  if (apiKey && apiKey.length > 15) {
+    try {
+      const prompt = `Actúa como Director de Costos y Presupuestos APU de Ingeniería Hospitalaria en IGC INTEGRA, C.A. (RIF: J-507899632).
+Genera entre 3 y 6 partidas técnicas de Análisis de Precios Unitarios (APU) bajo normas NFPA 99 / ASHRAE 170 / COVENIN para el siguiente alcance:
+- Proyecto / Requerimiento: ${descripcionProyecto || 'Servicio técnico hospitalario'}
+- Cliente / Sede: ${sedeNombre || 'Sede Principal'}
+
+Devuelve exclusivamente un arreglo JSON con objetos que cumplan exactamente este esquema:
+[
+  {
+    "codigo": "IGC-APU-01",
+    "descripcion": "Descripción técnica detallada de la partida",
+    "unidad": "SERV",
+    "cantidad": 1,
+    "precioUnitarioUSD": 185.0
+  }
+]`;
+
+      const parsed = await requestGeminiJson(prompt, apiKey, 0.25);
+      const validItems = normalizeValidatedApuItems(parsed);
+      if (validItems) {
+        return validItems;
+      }
+    } catch (err) {
+      console.warn('Usando respaldo local APU por error o timeout en Gemini:', err);
+    }
+  }
+
+  return buildLocalFallbackAPUBudgetItems({ descripcionProyecto, sedeNombre });
 };
 
-// Alias universales en Español e Inglés para compatibilidad total entre los 9 módulos
+// Alias universales en Español e Inglés para compatibilidad total entre los módulos
 export const generarDiagnosticoIA = generateTechnicalDiagnosis;
 export const diagnoseWorkOrderWithAI = generateTechnicalDiagnosis;
 export const generateWorkOrderDiagnosis = generateTechnicalDiagnosis;
@@ -338,6 +508,7 @@ export const generateBudgetWithAI = generateAPUBudgetItems;
 export const suggestAPUItemsWithAI = generateAPUBudgetItems;
 
 export default {
+  resolveGeminiApiKey,
   generateTechnicalDiagnosis,
   generarDiagnosticoIA,
   diagnoseWorkOrderWithAI,

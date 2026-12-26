@@ -648,7 +648,7 @@ export default function BudgetsPortal({
   const guardarPartidaEnBaseDatos = async (e) => {
     e.preventDefault();
     if (!formPartidaBD.descripcion.trim() || !formPartidaBD.codigo.trim()) {
-      alert('El Código y la Descripción de la partida son obligatorios.');
+      toast.error('El Código y la Descripción de la partida son obligatorios.');
       return;
     }
 
@@ -800,7 +800,7 @@ export default function BudgetsPortal({
 
   const agregarPartidaAlPresupuesto = async () => {
     if (!itemAlcanceRapido.descripcion.trim() && !itemAlcanceRapido.tituloPartida.trim()) {
-      alert('Ingresa la descripción de la partida para agregarla al capítulo.');
+      toast.error('Ingresa la descripción de la partida para agregarla al capítulo.');
       return;
     }
 
@@ -873,7 +873,7 @@ export default function BudgetsPortal({
   const guardarCotizacionCompleta = async (e) => {
     e.preventDefault();
     if (!formCotizacion.clienteNombre.trim()) {
-      alert('Ingresa el nombre del Cliente.');
+      toast.error('Ingresa el nombre del Cliente.');
       return;
     }
 
@@ -991,7 +991,7 @@ export default function BudgetsPortal({
 
   const redactarInformeConIA = async () => {
     if (!formDocumento.asunto.trim()) {
-      alert('Escribe primero el Asunto o motivo técnico para que la IA redacte el contenido.');
+      toast.error('Escribe primero el Asunto o motivo técnico para que la IA redacte el contenido.');
       return;
     }
     setGenerandoInformeIA(true);
@@ -1019,7 +1019,7 @@ export default function BudgetsPortal({
   const guardarInformeOCarta = async (e) => {
     e.preventDefault();
     if (!formDocumento.asunto.trim()) {
-      alert('Ingresa el Asunto del documento.');
+      toast.error('Ingresa el Asunto del documento.');
       return;
     }
 
@@ -1169,7 +1169,7 @@ export default function BudgetsPortal({
 
     const baseImponible = Number(modalFiscalSENIAT.montoBaseTramoUSD) || 0;
     if (baseImponible <= 0) {
-      alert('Ingresa un monto base válido mayor a $0.00 para emitir la factura.');
+      toast.error('Ingresa un monto base válido mayor a $0.00 para emitir la factura.');
       return;
     }
 
@@ -1362,8 +1362,15 @@ export default function BudgetsPortal({
     } = modalConciliacion;
     if (!presupuesto) return;
 
-    const tasaBCV = Number(tesoreria?.tasaBCV || 45.5);
+    const rawTasa = Number(tesoreria?.tasaBCV);
+    const tasaBCV = Number.isFinite(rawTasa) && rawTasa > 0 ? rawTasa : null;
     const esBancoBs = destinoCategoria === 'BANCO_BS';
+    if (esBancoBs && tasaBCV === null) {
+      toast.error(
+        'Configura primero una tasa BCV válida mayor a 0 antes de conciliar cobros en Bolívares.'
+      );
+      return;
+    }
     const montoFinal = esBancoBs
       ? Number((Number(montoNetoUSD) * tasaBCV).toFixed(2))
       : Number(montoNetoUSD);
@@ -1445,7 +1452,18 @@ export default function BudgetsPortal({
     e.preventDefault();
     if (!formGastoFiscal.concepto.trim() || !formGastoFiscal.montoOriginal) return;
 
-    const tasaBCV = Number(tesoreria?.tasaBCV || 45.5);
+    const rawTasa = Number(tesoreria?.tasaBCV);
+    const tasaBCV = Number.isFinite(rawTasa) && rawTasa > 0 ? rawTasa : null;
+    if (
+      (formGastoFiscal.moneda === 'BS' ||
+        (formGastoFiscal.tipo === 'EGRESO' && formGastoFiscal.origenTipoCuenta === 'BANCO_BS')) &&
+      tasaBCV === null
+    ) {
+      toast.error(
+        'Configura primero una tasa BCV válida mayor a 0 antes de registrar gastos en Bolívares.'
+      );
+      return;
+    }
     const otObj = ordenesTrabajo.find((o) => o.id === formGastoFiscal.otId);
 
     await addTransaction({

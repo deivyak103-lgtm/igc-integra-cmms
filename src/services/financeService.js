@@ -3,7 +3,6 @@ import { db } from '../config/firebase';
 import {
   collection,
   getDocs,
-  updateDoc,
   deleteDoc,
   doc,
   setDoc,
@@ -132,8 +131,21 @@ export const toggleUserSignaturePermission = async (userId, userEmail, permitir)
 // ============================================================================
 // 2. TESORERÍA GENERAL CONSOLIDADA MULTI-CAJA (OPCIÓN B: CONSOLIDACIÓN AUTOMÁTICA)
 // ============================================================================
+const normalizarTasaBcvPositiva = (valor) => {
+  if (
+    valor === null ||
+    valor === undefined ||
+    (typeof valor === 'string' && valor.trim() === '') ||
+    typeof valor === 'boolean'
+  ) {
+    return null;
+  }
+  const num = Number(valor);
+  return Number.isFinite(num) && num > 0 ? num : null;
+};
+
 export const INITIAL_TREASURY_STATE = {
-  tasaBCV: 45.5,
+  tasaBCV: null,
   cajaPrincipalUSD: {
     saldoTotalUSD: 0.0,
     baseMinimaUSD: 4000.0,
@@ -205,7 +217,7 @@ export const INITIAL_TREASURY_STATE = {
 
 // Calcula siempre el Saldo Consolidado Real sumando las 3 fuentes reales (Sin duplicar Caja Principal)
 export const calcularTotalesConsolidadosTesoreria = (tesoreriaData = {}) => {
-  const tasa = Number(tesoreriaData?.tasaBCV) || 45.5;
+  const tasa = normalizarTasaBcvPositiva(tesoreriaData?.tasaBCV);
   const totalCustodiaUSD = (tesoreriaData?.accionistas || []).reduce(
     (acc, a) => acc + Number(a.saldoCustodiaUSD || 0),
     0
@@ -218,7 +230,7 @@ export const calcularTotalesConsolidadosTesoreria = (tesoreriaData = {}) => {
     (acc, b) => acc + Number(b.saldoActualBs || 0),
     0
   );
-  const equivalenteBancosUSD = tasa > 0 ? totalBancosBs / tasa : 0;
+  const equivalenteBancosUSD = tasa !== null ? totalBancosBs / tasa : 0;
 
   // Opción B: El Saldo Total en Caja Principal ES la suma consolidada de todas las cuentas reales
   const liquidezTotalConsolidadaUSD = Number(
@@ -257,7 +269,7 @@ const normalizarEstadoTesoreria = (raw) => {
   return {
     ...INITIAL_TREASURY_STATE,
     ...base,
-    tasaBCV: Number(base.tasaBCV) || 45.5,
+    tasaBCV: normalizarTasaBcvPositiva(base.tasaBCV),
     cajaPrincipalUSD: {
       ...(base.cajaPrincipalUSD || {}),
       // Guardamos el consolidado automático y eliminamos cualquier saldo manual suelto
@@ -316,39 +328,6 @@ export const saveTreasuryData = async (nuevoEstado) => {
   return estadoActualizado;
 };
 
-// Reiniciar todos los saldos y movimientos de Tesorería a 0 (Conservando las cuentas creadas)
-export const resetTreasuryToZero = async () => {
-  const actual = await getTreasuryData();
-  const limpio = {
-    ...actual,
-    tasaBCV: Number(actual?.tasaBCV) || 45.5,
-    cajaPrincipalUSD: {
-      ...(actual?.cajaPrincipalUSD || {}),
-      saldoTotalUSD: 0,
-      baseMinimaUSD: Number(actual?.cajaPrincipalUSD?.baseMinimaUSD ?? 4000),
-      ultimaActualizacion: new Date().toISOString()
-    },
-    accionistas: (actual?.accionistas || INITIAL_TREASURY_STATE.accionistas).map((a) => ({
-      ...a,
-      saldoCustodiaUSD: 0,
-      ultimaOperacion: 'Saldo reiniciado a 0.00'
-    })),
-    plataformasUSD: (actual?.plataformasUSD || INITIAL_TREASURY_STATE.plataformasUSD).map((p) => ({
-      ...p,
-      saldoUSD: 0
-    })),
-    bancosNacionalesBs: (actual?.bancosNacionalesBs || INITIAL_TREASURY_STATE.bancosNacionalesBs).map((b) => ({
-      ...b,
-      saldoInicialBs: 0,
-      ingresosAcumuladosBs: 0,
-      egresosAcumuladosBs: 0,
-      saldoActualBs: 0
-    })),
-    bitacoraMovimientos: []
-  };
-  return await saveTreasuryData(limpio);
-};
-
 // ============================================================================
 // MOTOR UNIFICADO DE MOVIMIENTOS EN TESORERÍA (OPCIÓN B: SIEMPRE EN CUENTA REAL)
 // ============================================================================
@@ -364,7 +343,7 @@ export const ejecutarMovimientoEnTesoreria = async ({
   otFolio = ''
 }) => {
   const tesoreria = await getTreasuryData();
-  const tasa = Number(tesoreria.tasaBCV) || 45.5;
+  const tasa = normalizarTasaBcvPositiva(tesoreria.tasaBCV);
   const valorInput = Math.abs(Number(monto) || 0);
   const factor = tipoMovimiento === 'INGRESO' ? 1 : -1;
 
@@ -382,7 +361,8 @@ export const ejecutarMovimientoEnTesoreria = async ({
 
   if (tipoEfectivo === 'ACCIONISTA') {
     monedaRealCuenta = 'USD';
-    montoAplicadoEnCuenta = moneda === 'BS' ? Number((valorInput / tasa).toFixed(2)) : valorInput;
+    montoAplicadoEnCuenta =
+      moneda === 'BS' ? (tasa !== null ? Number((valorInput / tasa).toFixed(2)) : 0) : valorInput;
     equivalenteUSD = montoAplicadoEnCuenta;
     tesoreria.accionistas = (tesoreria.accionistas || []).map((acc) => {
       if (acc.id === idCuentaEfectiva) {
@@ -399,7 +379,8 @@ export const ejecutarMovimientoEnTesoreria = async ({
     });
   } else if (tipoEfectivo === 'PLATAFORMA_USD') {
     monedaRealCuenta = 'USD';
-    montoAplicadoEnCuenta = moneda === 'BS' ? Number((valorInput / tasa).toFixed(2)) : valorInput;
+    montoAplicadoEnCuenta =
+      moneda === 'BS' ? (tasa !== null ? Number((valorInput / tasa).toFixed(2)) : 0) : valorInput;
     equivalenteUSD = montoAplicadoEnCuenta;
     tesoreria.plataformasUSD = (tesoreria.plataformasUSD || []).map((p) => {
       if (p.id === idCuentaEfectiva) {
@@ -417,9 +398,9 @@ export const ejecutarMovimientoEnTesoreria = async ({
     monedaRealCuenta = 'BS';
     // Si el usuario ingresó el monto en USD pero eligió pagar desde un Banco en Bs, convertir a Bs con tasa BCV
     montoAplicadoEnCuenta =
-      moneda === 'USD' ? Number((valorInput * tasa).toFixed(2)) : valorInput;
+      moneda === 'USD' ? (tasa !== null ? Number((valorInput * tasa).toFixed(2)) : 0) : valorInput;
     equivalenteUSD =
-      moneda === 'USD' ? valorInput : Number((valorInput / tasa).toFixed(2));
+      moneda === 'USD' ? valorInput : tasa !== null ? Number((valorInput / tasa).toFixed(2)) : 0;
 
     tesoreria.bancosNacionalesBs = (tesoreria.bancosNacionalesBs || []).map((b) => {
       if (b.id === idCuentaEfectiva) {
@@ -679,10 +660,7 @@ export const getBudgets = async () => {
   const mapa = new Map();
 
   try {
-    const [snapBudgets, snapPresupuestos] = await Promise.all([
-      getDocs(collection(db, 'budgets')).catch(() => null),
-      getDocs(collection(db, 'presupuestos')).catch(() => null)
-    ]);
+    const snapBudgets = await getDocs(collection(db, 'budgets')).catch(() => null);
 
     if (snapBudgets) {
       snapBudgets.forEach((d) => {
@@ -692,21 +670,8 @@ export const getBudgets = async () => {
         }
       });
     }
-
-    if (snapPresupuestos) {
-      snapPresupuestos.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          !eliminados.has(d.id) &&
-          !(data.id && eliminados.has(data.id)) &&
-          !mapa.has(d.id)
-        ) {
-          mapa.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
-        }
-      });
-    }
   } catch (err) {
-    console.warn('Usando caché local de presupuestos:', err);
+    console.warn('Usando caché local de propuestas:', err);
   }
 
   try {
@@ -800,15 +765,9 @@ export const deleteBudget = async (id) => {
   localStorage.setItem(STORAGE_KEYS.PRESUPUESTOS, JSON.stringify(filtrados));
 
   try {
-    await Promise.all([
-      deleteDoc(doc(db, 'budgets', id)).catch(() => {}),
-      deleteDoc(doc(db, 'presupuestos', id)).catch(() => {})
-    ]);
+    await deleteDoc(doc(db, 'budgets', id)).catch(() => {});
 
-    const [snapB, snapP] = await Promise.all([
-      getDocs(collection(db, 'budgets')).catch(() => null),
-      getDocs(collection(db, 'presupuestos')).catch(() => null)
-    ]);
+    const snapB = await getDocs(collection(db, 'budgets')).catch(() => null);
     const promesas = [];
     if (snapB) {
       snapB.forEach((d) => {
@@ -823,62 +782,11 @@ export const deleteBudget = async (id) => {
         }
       });
     }
-    if (snapP) {
-      snapP.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          d.id === id ||
-          data.id === id ||
-          (objetivo?.codigo && data.codigo === objetivo.codigo)
-        ) {
-          agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'presupuestos', d.id)).catch(() => {}));
-        }
-      });
-    }
     await Promise.all(promesas);
   } catch (err) {
-    console.warn('Eliminando presupuesto en caché local:', err);
+    console.warn('Eliminando propuesta en caché local:', err);
   }
 
-  return true;
-};
-
-export const clearAllBudgetsToZero = async () => {
-  const actuales = await getBudgets();
-  const ids = actuales.map((b) => b.id);
-  agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [
-    ...ids,
-    'bud-hcc-001',
-    'bud-cmc-001',
-    'bud-001',
-    'bud-002'
-  ]);
-  localStorage.setItem(STORAGE_KEYS.PRESUPUESTOS, JSON.stringify([]));
-  localStorage.removeItem('igc_budgets_cache_v2');
-
-  try {
-    const [snapB, snapP] = await Promise.all([
-      getDocs(collection(db, 'budgets')).catch(() => null),
-      getDocs(collection(db, 'presupuestos')).catch(() => null)
-    ]);
-    const promesas = [];
-    if (snapB) {
-      snapB.forEach((d) => {
-        agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'budgets', d.id)).catch(() => {}));
-      });
-    }
-    if (snapP) {
-      snapP.forEach((d) => {
-        agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'presupuestos', d.id)).catch(() => {}));
-      });
-    }
-    await Promise.all(promesas);
-  } catch {
-    // Ignorar
-  }
   return true;
 };
 
@@ -1033,40 +941,12 @@ export const deleteCorporateDocument = async (id) => {
   return true;
 };
 
-export const clearAllCorporateDocsToZero = async () => {
-  const actuales = await getCorporateDocuments();
-  const ids = actuales.map((d) => d.id);
-  agregarASetEliminados(STORAGE_KEYS.DELETED_CORP_DOCS, [...ids, 'doc-hcc-001']);
-  localStorage.setItem(STORAGE_KEYS.CORP_DOCS, JSON.stringify([]));
-
-  for (const idBorrar of ids) {
-    try {
-      await deleteDoc(doc(db, 'corporateDocuments', idBorrar)).catch(() => {});
-    } catch {
-      // Ignorar
-    }
-  }
-  return true;
-};
-
 // ============================================================================
-// 6. TRANSACCIONES DE GASTOS, COMPRAS Y CXP (CONECTADAS A LAS 3 FUENTES REALES)
+// 6. TRANSACCIONES LEGACY EN CACHÉ LOCAL (COLECCIÓN REMOTA CERRADA EN ZERO-TRUST)
 // ============================================================================
 export const getTransactions = async () => {
   const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS);
   const mapa = new Map();
-
-  try {
-    const snap = await getDocs(collection(db, 'transactions'));
-    snap.forEach((d) => {
-      const data = d.data() || {};
-      if (!eliminados.has(d.id) && !(data.id && eliminados.has(data.id))) {
-        mapa.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
-      }
-    });
-  } catch (err) {
-    console.warn('Usando transacciones locales:', err);
-  }
 
   try {
     const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.TRANSACCIONES) || '[]');
@@ -1088,12 +968,16 @@ export const getTransactions = async () => {
 
 export const addTransaction = async (trxData) => {
   const idDoc = trxData.id || 'trx-' + Date.now();
-  const tasaActual = Number(trxData.tasaBCV) || 45.5;
+  const tasaActual =
+    normalizarTasaBcvPositiva(trxData.tasaBCV) ??
+    normalizarTasaBcvPositiva((await getTreasuryData())?.tasaBCV);
   const moneda = trxData.moneda || 'USD';
   const montoOriginal = Number(trxData.montoOriginal || trxData.montoUSD || trxData.amount || 0);
   const montoEquivalenteUSD =
     moneda === 'BS'
-      ? Number((montoOriginal / tasaActual).toFixed(2))
+      ? tasaActual !== null
+        ? Number((montoOriginal / tasaActual).toFixed(2))
+        : 0
       : Number(montoOriginal.toFixed(2));
 
   let movimientoTesoreriaId = trxData.movimientoTesoreriaId || '';
@@ -1126,6 +1010,7 @@ export const addTransaction = async (trxData) => {
     id: idDoc,
     fecha: trxData.fecha || new Date().toISOString().slice(0, 10),
     moneda,
+    tasaBCV: tasaActual,
     montoOriginal,
     montoUSD: montoEquivalenteUSD,
     amount: montoEquivalenteUSD,
@@ -1138,12 +1023,6 @@ export const addTransaction = async (trxData) => {
     ivaFacturaUSD: Number(trxData.ivaFacturaUSD || 0),
     createdAt: new Date().toISOString()
   };
-
-  try {
-    await setDoc(doc(db, 'transactions', idDoc), nueva);
-  } catch (err) {
-    console.warn('Transacción guardada en local:', err);
-  }
 
   const actuales = await getTransactions();
   const actualizadas = [nueva, ...actuales.filter((t) => t.id !== idDoc)];
@@ -1180,12 +1059,6 @@ export const updateTransaction = async (id, updates) => {
   const previo = actuales.find((t) => t.id === id) || {};
   const actualizada = { ...previo, ...updates, id };
 
-  try {
-    await setDoc(doc(db, 'transactions', id), actualizada);
-  } catch {
-    // Local
-  }
-
   const actualizadas = actuales.map((t) => (t.id === id ? actualizada : t));
   localStorage.setItem(STORAGE_KEYS.TRANSACCIONES, JSON.stringify(actualizadas));
   return actualizada;
@@ -1205,56 +1078,6 @@ export const deleteTransaction = async (id) => {
   const filtradas = actuales.filter((t) => t.id !== id);
   localStorage.setItem(STORAGE_KEYS.TRANSACCIONES, JSON.stringify(filtradas));
 
-  try {
-    await deleteDoc(doc(db, 'transactions', id)).catch(() => {});
-    const snap = await getDocs(collection(db, 'transactions')).catch(() => null);
-    if (snap) {
-      const promesas = [];
-      snap.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          d.id === id ||
-          data.id === id ||
-          (objetivo?.concepto && data.concepto === objetivo.concepto && data.montoUSD === objetivo.montoUSD)
-        ) {
-          agregarASetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'transactions', d.id)).catch(() => {}));
-        }
-      });
-      await Promise.all(promesas);
-    }
-  } catch {
-    // Eliminado en local
-  }
-  return true;
-};
-
-export const clearAllTransactionsToZero = async () => {
-  const actuales = await getTransactions();
-  const ids = actuales.map((t) => t.id);
-  agregarASetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS, [
-    ...ids,
-    'trx-001',
-    'trx-002',
-    'trx-seed-1',
-    'trx-seed-2'
-  ]);
-  localStorage.setItem(STORAGE_KEYS.TRANSACCIONES, JSON.stringify([]));
-  localStorage.removeItem('igc_transactions_cache');
-
-  try {
-    const snap = await getDocs(collection(db, 'transactions')).catch(() => null);
-    if (snap) {
-      const promesas = [];
-      snap.forEach((d) => {
-        agregarASetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'transactions', d.id)).catch(() => {}));
-      });
-      await Promise.all(promesas);
-    }
-  } catch {
-    // Ignorar
-  }
   return true;
 };
 
@@ -1350,61 +1173,14 @@ export const deleteKardexItem = async (id) => {
   return true;
 };
 
-export const clearAllKardexToZero = async () => {
-  const resumen = await getKardexValuationSummary();
-  const ids = (resumen.items || []).map((i) => i.id);
-  agregarASetEliminados(STORAGE_KEYS.DELETED_KARDEX, [
-    ...ids,
-    'rep-001',
-    'rep-002',
-    'rep-003'
-  ]);
-  localStorage.setItem(STORAGE_KEYS.KARDEX, JSON.stringify([]));
-  localStorage.setItem(STORAGE_KEYS.KARDEX_V2, JSON.stringify([]));
-
-  try {
-    const [snapKdx, snapInv] = await Promise.all([
-      getDocs(collection(db, 'kardexItems')).catch(() => null),
-      getDocs(collection(db, 'inventory')).catch(() => null)
-    ]);
-    const promesas = [];
-    if (snapKdx) {
-      snapKdx.forEach((d) => {
-        agregarASetEliminados(STORAGE_KEYS.DELETED_KARDEX, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'kardexItems', d.id)).catch(() => {}));
-      });
-    }
-    if (snapInv) {
-      snapInv.forEach((d) => {
-        agregarASetEliminados(STORAGE_KEYS.DELETED_KARDEX, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'inventory', d.id)).catch(() => {}));
-      });
-    }
-    await Promise.all(promesas);
-  } catch {
-    // Ignorar
-  }
-  return true;
-};
-
-export const resetAllFinancialAndKardexToZero = async () => {
-  await Promise.all([
-    resetTreasuryToZero(),
-    clearAllBudgetsToZero(),
-    clearAllTransactionsToZero(),
-    clearAllKardexToZero()
-  ]);
-  return await getTreasuryData();
-};
-
 export const getFinancialSummary = async () => {
-  const [budgets, transactions, treasury, kardex] = await Promise.all([
+  const [budgets, transactionsList, treasury, kardex] = await Promise.all([
     getBudgets(),
     getTransactions(),
     getTreasuryData(),
     getKardexValuationSummary()
   ]);
-  return { budgets, transactions, treasury, kardex };
+  return { budgets, transactions: transactionsList, treasury, kardex };
 };
 
 export const seedMasterCatalog = getMasterCatalog;
@@ -1455,8 +1231,6 @@ export default {
   calcularTotalesConsolidadosTesoreria,
   getTreasuryData,
   saveTreasuryData,
-  resetTreasuryToZero,
-  resetAllFinancialAndKardexToZero,
   ejecutarMovimientoEnTesoreria,
   revertirMovimientoTesoreria,
   conciliarCobroEnTesoreria,
@@ -1470,7 +1244,6 @@ export default {
   updateBudgetStatus,
   deleteBudget,
   eliminarPresupuesto,
-  clearAllBudgetsToZero,
   convertBudgetToWorkOrder,
   convertirPresupuestoAOT,
   convertBudgetToOT,
@@ -1481,7 +1254,6 @@ export default {
   guardarDocumentoCorporativo,
   deleteCorporateDocument,
   eliminarDocumentoCorporativo,
-  clearAllCorporateDocsToZero,
   getTransactions,
   obtenerTransacciones,
   getCashFlow,
@@ -1492,10 +1264,8 @@ export default {
   updateTransaction,
   deleteTransaction,
   eliminarTransaccion,
-  clearAllTransactionsToZero,
   getKardexValuationSummary,
   deleteKardexItem,
-  clearAllKardexToZero,
   getFinancialSummary,
   INITIAL_MASTER_CATALOG_SEED,
   getMasterCatalog,

@@ -147,7 +147,7 @@ describe('permissions — Matriz RBAC Zero-Trust (4 Dominios · 11 Módulos)', (
     }
   });
 
-  it('AUDITOR_CLIENTE queda aislado de finanzas, comercial, recursos, móvil, catálogos y chat', () => {
+  it('AUDITOR_CLIENTE no habilita ningún módulo de escritorio hasta Sprint 6B (cero permission-denied) y queda aislado de móvil, catálogos y chat', () => {
     const perms = getUserPermissions(
       {
         uid: 'u-aud',
@@ -158,20 +158,12 @@ describe('permissions — Matriz RBAC Zero-Trust (4 Dominios · 11 Módulos)', (
       },
       CEO_EMAILS
     );
-    const ids = getAllowedDesktopModules(perms).map((m) => m.id);
-    expect(ids).toEqual([
-      'MOD_2_ZONAS',
-      'MOD_3_EQUIPOS',
-      'MOD_4_OTS',
-      'MOD_5_PREVENTIVOS',
-      'MOD_10_HELPDESK',
-      'MOD_11_INGENIERIA'
-    ]);
-    expect(canAccessModule('MOD_1_BI', perms)).toBe(false);
-    expect(canAccessModule('MOD_6_COMERCIAL', perms)).toBe(false);
-    expect(canAccessModule('MOD_7_SENIAT', perms)).toBe(false);
-    expect(canAccessModule('MOD_12_VENTAS', perms)).toBe(false);
-    expect(canAccessModule('MOD_8_RECURSOS', perms)).toBe(false);
+    expect(perms.isApproved).toBe(true);
+    expect(perms.isAuditorCliente).toBe(true);
+    expect(getAllowedDesktopModules(perms)).toEqual([]);
+    for (const mod of DESKTOP_MODULES_CONFIG) {
+      expect(canAccessModule(mod.id, perms)).toBe(false);
+    }
     expect(perms.canOpenMobileApp).toBe(false);
     expect(perms.canOpenChat).toBe(false);
     expect(perms.canManageCatalogs).toBe(false);

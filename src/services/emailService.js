@@ -1,4 +1,5 @@
 // src/services/emailService.js
+import { toast } from 'sonner';
 
 const STORAGE_ZOHO_CONFIG = 'igc_zoho_emailjs_config';
 
@@ -35,7 +36,7 @@ export const enviarCorreoCorporativoZoho = async ({
   const emailLimpio = (destinatarioEmail || '').split('/')[0].trim();
 
   if (!emailLimpio) {
-    alert('El registro actual no tiene un correo electrónico de destinatario válido.');
+    toast.error('El registro actual no tiene un correo electrónico de destinatario válido.');
     return false;
   }
 
@@ -62,16 +63,25 @@ export const enviarCorreoCorporativoZoho = async ({
       });
 
       if (response.ok) {
-        alert(`Correo corporativo enviado exitosamente a ${emailLimpio} a través de Zoho Mail.`);
+        toast.success(
+          `Correo corporativo enviado exitosamente a ${emailLimpio} a través de Zoho Mail.`
+        );
         return true;
       }
+
+      toast.warning(
+        'EmailJS no pudo completar el envío directo. Abriendo tu cliente de correo predeterminado...'
+      );
     } catch (error) {
       console.warn('Error en API EmailJS, abriendo cliente de correo directo:', error);
+      toast.warning(
+        'No fue posible conectar con EmailJS. Abriendo tu cliente de correo predeterminado...'
+      );
     }
   }
 
-  // Disparo directo enriquecido al cliente de correo Zoho Mail / predeterminado
-  const mailtoUrl = `mailto:${encodeURIComponent(emailLimpio)}?subject=${encodeURIComponent(asunto)}&body=${encodeURIComponent(cuerpoMensaje)}`;
-  window.open(mailtoUrl, '_blank');
+  // Disparo directo enriquecido al cliente de correo Zoho Mail / predeterminado sin abrir pestaña en blanco
+  const mailtoUrl = `mailto:${encodeURIComponent(emailLimpio)}?subject=${encodeURIComponent(asunto || '')}&body=${encodeURIComponent(cuerpoMensaje || '')}`;
+  window.location.href = mailtoUrl;
   return true;
 };
