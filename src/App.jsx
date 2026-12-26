@@ -24,14 +24,11 @@ import {
 
 import { auth, db } from './config/firebase';
 import CorporateLogo from './components/CorporateLogo';
-import CatalogManagerModal from './components/CatalogManagerModal';
-import CorporateChat from './components/CorporateChat';
-import LoginPortal, { CEO_MASTER_EMAILS } from './pages/auth/LoginPortal';
-import CeoControlModal from './features/admin/CeoControlModal';
 import { CommandPalette, MODULE_ICON_MAP } from './app/CommandPalette';
 import { syncUserToInternalDirectory } from './shared/lib/directorySync';
 import { registrarAuditoriaBorrado } from './shared/lib/auditLogger';
 import {
+  CEO_MASTER_EMAILS,
   DESKTOP_DOMAINS,
   canAccessModule,
   getAllowedDesktopModules,
@@ -49,8 +46,6 @@ import {
   Tooltip,
   TooltipProvider
 } from './shared/ui';
-
-export { registrarAuditoriaBorrado } from './shared/lib/auditLogger';
 
 // Tiempo máximo de inactividad permitido: 30 minutos
 const INACTIVIDAD_LIMITE_MS = 30 * 60 * 1000;
@@ -102,6 +97,14 @@ const SalesCatalogPortal = React.lazy(() =>
 );
 const PublicStorefront = React.lazy(() =>
   import('./features/catalog/PublicStorefront')
+);
+const LoginPortal = React.lazy(() => import('./pages/auth/LoginPortal'));
+const CatalogManagerModal = React.lazy(() =>
+  import('./components/CatalogManagerModal')
+);
+const CorporateChat = React.lazy(() => import('./components/CorporateChat'));
+const CeoControlModal = React.lazy(() =>
+  import('./features/admin/CeoControlModal')
 );
 
 export default function App() {
@@ -177,7 +180,7 @@ export default function App() {
   const [chatAbierto, setChatAbierto] = useState(false);
   const [conteoMensajesChat, setConteoMensajesChat] = useState(0);
 
-  const ultimaActividadMsRef = useRef(Date.now());
+  const ultimaActividadMsRef = useRef(0);
   const ultimoThrottleActividadRef = useRef(0);
   const usuarioActivoRef = useRef(null);
   const moduloInicializadoUidRef = useRef(null);
@@ -187,13 +190,20 @@ export default function App() {
     usuarioActivoRef.current = usuarioActivo;
   }, [usuarioActivo]);
 
-  // Purga inicial de almacenamiento legacy inseguro en localStorage
+  // Purga inicial de almacenamiento legacy inseguro y listas negras huérfanas en localStorage
   useEffect(() => {
     try {
       localStorage.removeItem('igc_session_user');
       localStorage.removeItem('igc_usuarios_registrados');
       localStorage.removeItem('igc_solicitudes_acceso');
       localStorage.removeItem('igc_ceo_custom_password');
+
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('igc_deleted_')) {
+          localStorage.removeItem(key);
+        }
+      }
     } catch {
       // Ignorar
     }
@@ -576,7 +586,7 @@ export default function App() {
     let timerId = null;
 
     const leerUltimaActividadCompartida = () => {
-      let compartida = 0;
+      let compartida;
       try {
         compartida = Number(localStorage.getItem(STORAGE_KEY_LAST_ACTIVITY) || 0);
       } catch {
@@ -718,14 +728,6 @@ export default function App() {
       return;
     }
     try {
-      let idsEliminados = new Set();
-      try {
-        const delArr = JSON.parse(localStorage.getItem('igc_deleted_zones_ids') || '[]');
-        if (Array.isArray(delArr)) idsEliminados = new Set(delArr);
-      } catch {
-        // Ignorar
-      }
-
       const mapaSedes = new Map();
       let leyoNubeExitosamente = false;
 
@@ -733,7 +735,6 @@ export default function App() {
         const snap = await getDocs(collection(db, 'zones'));
         leyoNubeExitosamente = true;
         snap.forEach((d) => {
-          if (idsEliminados.has(d.id)) return;
           const data = d.data() || {};
           if (
             !data.parentId ||
@@ -775,7 +776,7 @@ export default function App() {
         const locales = JSON.parse(localStorage.getItem('igc_zones_cache') || '[]');
         if (Array.isArray(locales)) {
           locales.forEach((z) => {
-            if (!z || !z.id || idsEliminados.has(z.id)) return;
+            if (!z || !z.id) return;
             if (
               !z.parentId ||
               z.parentId === 'ROOT' ||
@@ -978,19 +979,33 @@ export default function App() {
             <span>{avisoCierreInactividad}</span>
           </div>
         )}
-        <LoginPortal
-          onLoginSuccess={() => {
-            setAvisoCierreInactividad('');
-            const host = window.location.hostname.toLowerCase();
-            if (host.startsWith('appmovil.') || host.includes('appmovil')) {
-              setVistaMovilPantallaCompleta(true);
-            } else if (host.startsWith('app.') && window.innerWidth >= 768) {
-              setVistaMovilPantallaCompleta(false);
-            } else if (window.innerWidth < 768) {
-              setVistaMovilPantallaCompleta(true);
-            }
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="min-h-dvh bg-slate-950 text-white flex flex-col items-center justify-center gap-4 px-4">
+              <div className="bg-white rounded-xl p-2.5 shadow-md">
+                <CorporateLogo maxHeight="48px" maxWidth="160px" />
+              </div>
+              <div className="inline-flex items-center gap-2 text-xs font-medium text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                <span>Cargando portal seguro IGC INTEGRA...</span>
+              </div>
+            </div>
+          }
+        >
+          <LoginPortal
+            onLoginSuccess={() => {
+              setAvisoCierreInactividad('');
+              const host = window.location.hostname.toLowerCase();
+              if (host.startsWith('appmovil.') || host.includes('appmovil')) {
+                setVistaMovilPantallaCompleta(true);
+              } else if (host.startsWith('app.') && window.innerWidth >= 768) {
+                setVistaMovilPantallaCompleta(false);
+              } else if (window.innerWidth < 768) {
+                setVistaMovilPantallaCompleta(true);
+              }
+            }}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -1607,46 +1622,52 @@ export default function App() {
           onOpenCeoAdmin={abrirPanelCeo}
         />
 
-        {/* CHAT CORPORATIVO UNIFICADO EN TIEMPO REAL (OCULTO PARA AUDITOR_CLIENTE) */}
-        {!esAuditorCliente && (
-          <CorporateChat
-            usuarioActivo={usuarioActivo}
-            esCEO={esCEO}
-            sedeActivaId={sedeActivaId}
-            sedeActivaNombre={sedeObjetoActivo.nombre}
-            usuariosDirectorio={usuariosRegistrados}
-            modoEmbebido={false}
-            abierto={chatAbierto}
-            onCerrar={() => setChatAbierto(false)}
-            onMensajesChange={setConteoMensajesChat}
-          />
+        {/* CHAT CORPORATIVO UNIFICADO EN TIEMPO REAL (DESMONTADO CUANDO ESTÁ CERRADO) */}
+        {!esAuditorCliente && chatAbierto && (
+          <Suspense fallback={null}>
+            <CorporateChat
+              usuarioActivo={usuarioActivo}
+              esCEO={esCEO}
+              sedeActivaId={sedeActivaId}
+              sedeActivaNombre={sedeObjetoActivo.nombre}
+              usuariosDirectorio={usuariosRegistrados}
+              modoEmbebido={false}
+              abierto={chatAbierto}
+              onCerrar={() => setChatAbierto(false)}
+              onMensajesChange={setConteoMensajesChat}
+            />
+          </Suspense>
         )}
 
-        {/* GESTOR DE CATÁLOGOS DINÁMICOS */}
-        {!esAuditorCliente && (
-          <CatalogManagerModal
-            abierto={modalCatalogosAbierto}
-            onCerrar={() => setModalCatalogosAbierto(false)}
-          />
+        {/* GESTOR DE CATÁLOGOS DINÁMICOS (DESMONTADO CUANDO ESTÁ CERRADO) */}
+        {!esAuditorCliente && modalCatalogosAbierto && (
+          <Suspense fallback={null}>
+            <CatalogManagerModal
+              abierto={modalCatalogosAbierto}
+              onCerrar={() => setModalCatalogosAbierto(false)}
+            />
+          </Suspense>
         )}
 
-        {/* CENTRO DE CONTROL PRESIDENCIAL ZERO-TRUST (EXCLUSIVO CEO) */}
-        {esCEO && (
-          <CeoControlModal
-            abierto={modalUsuariosAbierto}
-            onCerrar={() => setModalUsuariosAbierto(false)}
-            esCEO={esCEO}
-            usuarioActivo={usuarioActivo}
-            ceoMasterEmails={CEO_MASTER_EMAILS}
-            sedesDisponibles={sedesDisponibles}
-            usuariosRegistrados={usuariosRegistrados}
-            setUsuariosRegistrados={setUsuariosRegistrados}
-            solicitudesPendientes={solicitudesPendientes}
-            usuariosSuspendidos={usuariosSuspendidos}
-            bitacoraBorrados={bitacoraBorrados}
-            onRecargarUsuarios={cargarUsuariosYSolicitudes}
-            onRecargarBitacora={cargarBitacoraAuditoria}
-          />
+        {/* CENTRO DE CONTROL PRESIDENCIAL ZERO-TRUST (EXCLUSIVO CEO · DESMONTADO CUANDO ESTÁ CERRADO) */}
+        {esCEO && modalUsuariosAbierto && (
+          <Suspense fallback={null}>
+            <CeoControlModal
+              abierto={modalUsuariosAbierto}
+              onCerrar={() => setModalUsuariosAbierto(false)}
+              esCEO={esCEO}
+              usuarioActivo={usuarioActivo}
+              ceoMasterEmails={CEO_MASTER_EMAILS}
+              sedesDisponibles={sedesDisponibles}
+              usuariosRegistrados={usuariosRegistrados}
+              setUsuariosRegistrados={setUsuariosRegistrados}
+              solicitudesPendientes={solicitudesPendientes}
+              usuariosSuspendidos={usuariosSuspendidos}
+              bitacoraBorrados={bitacoraBorrados}
+              onRecargarUsuarios={cargarUsuariosYSolicitudes}
+              onRecargarBitacora={cargarBitacoraAuditoria}
+            />
+          </Suspense>
         )}
       </div>
     </TooltipProvider>

@@ -13,6 +13,7 @@ import {
 } from '../../domain/finance/treasuryMath.js';
 import { getZones } from '../../services/assetsService';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import type {
   EngineeringProjectMetadata,
   HvacCalculationInput,
@@ -22,7 +23,6 @@ import type {
 } from './engineeringCalculators';
 
 const CALCULATIONS_CACHE_KEY = 'igc_engineering_calculations_v1';
-const DELETED_CALCULATIONS_CACHE_KEY = 'igc_deleted_engineering_calcs_ids';
 
 const CEO_EMAILS = new Set([
   'deivy.melendez@igcintegra.com',
@@ -137,18 +137,6 @@ export function canUserDeleteEngineeringMemory(
   return MANAGEMENT_ROLES.has(rol);
 }
 
-function readLocalIdSet(key: string): Set<string> {
-  if (typeof window === 'undefined') return new Set<string>();
-  try {
-    const raw = window.localStorage.getItem(key);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return new Set<string>();
-    return new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean));
-  } catch {
-    return new Set<string>();
-  }
-}
-
 export function buildEngineeringSedeOptions(
   rawZones: Array<Record<string, unknown>>
 ): EngineeringSedeOption[] {
@@ -244,8 +232,6 @@ function writeMemoriesLocalCache(list: SavedEngineeringMemoryRecord[]): void {
 export async function fetchEngineeringWorkspaceBundle(
   sedesFallback: Array<Record<string, unknown>> = []
 ): Promise<EngineeringWorkspaceBundle> {
-  const deletedIds = readLocalIdSet(DELETED_CALCULATIONS_CACHE_KEY);
-
   const [zonesRes, snapCalcs] = await Promise.all([
     getZones().catch(() => []),
     getDocs(collection(db, 'engineeringCalculations')).catch(() => null)
@@ -261,24 +247,20 @@ export async function fetchEngineeringWorkspaceBundle(
 
   if (snapCalcs) {
     snapCalcs.forEach((docSnap) => {
-      if (!deletedIds.has(docSnap.id)) {
-        const normalized = normalizeMemoryDoc({
-          ...docSnap.data(),
-          id: docSnap.id
-        });
-        byId.set(normalized.id, normalized);
-      }
+      const normalized = normalizeMemoryDoc({
+        ...docSnap.data(),
+        id: docSnap.id
+      });
+      byId.set(normalized.id, normalized);
     });
-  }
-
-  if (byId.size === 0 && typeof window !== 'undefined') {
+  } else if (typeof window !== 'undefined') {
     try {
       const localRaw = window.localStorage.getItem(CALCULATIONS_CACHE_KEY);
       const parsed = localRaw ? JSON.parse(localRaw) : [];
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           const cleanId = toSafeText(item?.id);
-          if (cleanId && !deletedIds.has(cleanId) && !byId.has(cleanId)) {
+          if (cleanId && !byId.has(cleanId)) {
             byId.set(cleanId, normalizeMemoryDoc(item));
           }
         }
@@ -389,21 +371,10 @@ export async function deleteEngineeringMemoryRecord(params: {
     );
   }
 
-  await deleteDoc(doc(db, 'engineeringCalculations', params.memory.id)).catch(
-    () => {}
-  );
-
-  if (typeof window !== 'undefined') {
-    try {
-      const deletedSet = readLocalIdSet(DELETED_CALCULATIONS_CACHE_KEY);
-      deletedSet.add(params.memory.id);
-      window.localStorage.setItem(
-        DELETED_CALCULATIONS_CACHE_KEY,
-        JSON.stringify(Array.from(deletedSet))
-      );
-    } catch {
-      // Ignorar storage
-    }
+  try {
+    await deleteDoc(doc(db, 'engineeringCalculations', params.memory.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'la memoria técnica de cálculo');
   }
 
   const nextList = params.existingMemories.filter(
@@ -422,5 +393,5 @@ export async function deleteEngineeringMemoryRecord(params: {
     nombre: params.memory.nombreEspacioEvaluado,
     detalle: `Cliente/Sede: ${params.memory.clienteNombre} · ${params.memory.totalBTU} BTU/h (${params.memory.totalTR} TR)`,
     usuario: params.usuarioActivo ?? null
-  });
+  }).catch(() => null);
 }

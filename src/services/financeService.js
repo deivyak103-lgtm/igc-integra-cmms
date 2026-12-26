@@ -8,6 +8,7 @@ import {
   setDoc,
   getDoc
 } from 'firebase/firestore';
+import { formatFirestoreDeleteError } from '../shared/lib/firestoreDeleteError';
 
 const STORAGE_KEYS = {
   TESORERIA: 'igc_tesoreria_consolidada_v2',
@@ -16,34 +17,11 @@ const STORAGE_KEYS = {
   CATALOGO_APU: 'igc_master_catalog_v3',
   CORP_DOCS: 'igc_corporate_docs_cache_v1',
   KARDEX: 'igc_kardex_cache_v1',
-  KARDEX_V2: 'igc_kardex_inventory_v2',
-  DELETED_BUDGETS: 'igc_deleted_budgets_ids',
-  DELETED_TRANSACTIONS: 'igc_deleted_transactions_ids',
-  DELETED_CORP_DOCS: 'igc_deleted_corp_docs_ids',
-  DELETED_CATALOG_APU: 'igc_deleted_apu_ids',
-  DELETED_KARDEX: 'igc_deleted_kardex_ids'
+  KARDEX_V2: 'igc_kardex_inventory_v2'
 };
 
-const obtenerSetEliminados = (key) => {
-  try {
-    const arr = JSON.parse(localStorage.getItem(key) || '[]');
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
-};
-
-const agregarASetEliminados = (key, ids = []) => {
-  try {
-    const actual = obtenerSetEliminados(key);
-    ids.forEach((id) => {
-      if (id) actual.add(String(id));
-    });
-    localStorage.setItem(key, JSON.stringify(Array.from(actual)));
-  } catch {
-    // Ignorar error de storage
-  }
-};
+const LEGACY_SEED_TRX_IDS = new Set(['trx-001', 'trx-002']);
+const LEGACY_SEED_KARDEX_IDS = new Set(['rep-001', 'rep-002', 'rep-003']);
 
 // ============================================================================
 // 1. GESTIÓN DE FIRMAS DIGITALES Y PERMISOS DE FIRMA POR USUARIO (FIRESTORE ZERO-TRUST)
@@ -570,31 +548,32 @@ export const INITIAL_MASTER_CATALOG_SEED = [
 ];
 
 export const getMasterCatalog = async () => {
-  const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_CATALOG_APU);
   const mapa = new Map();
+  let leyoNube = false;
 
   try {
     const snap = await getDocs(collection(db, 'masterCatalog'));
+    leyoNube = true;
     snap.forEach((d) => {
-      if (!eliminados.has(d.id)) {
-        mapa.set(d.id, { ...d.data(), id: d.id });
-      }
+      mapa.set(d.id, { ...d.data(), id: d.id });
     });
   } catch (err) {
     console.warn('Leyendo base de datos de partidas desde almacenamiento local:', err);
   }
 
-  const guardados = JSON.parse(localStorage.getItem(STORAGE_KEYS.CATALOGO_APU) || 'null');
-  if (Array.isArray(guardados)) {
-    guardados.forEach((loc) => {
-      if (loc && loc.id && !eliminados.has(loc.id) && !mapa.has(loc.id)) {
-        mapa.set(loc.id, loc);
-      }
-    });
-  } else if (mapa.size === 0 && guardados === null) {
-    INITIAL_MASTER_CATALOG_SEED.forEach((item) => {
-      if (!eliminados.has(item.id)) mapa.set(item.id, item);
-    });
+  if (!leyoNube) {
+    const guardados = JSON.parse(localStorage.getItem(STORAGE_KEYS.CATALOGO_APU) || 'null');
+    if (Array.isArray(guardados)) {
+      guardados.forEach((loc) => {
+        if (loc && loc.id && !mapa.has(loc.id)) {
+          mapa.set(loc.id, loc);
+        }
+      });
+    } else if (mapa.size === 0 && guardados === null) {
+      INITIAL_MASTER_CATALOG_SEED.forEach((item) => {
+        mapa.set(item.id, item);
+      });
+    }
   }
 
   const lista = Array.from(mapa.values());
@@ -636,16 +615,21 @@ export const saveMasterCatalogItem = async (item) => {
 
 export const deleteMasterCatalogItem = async (id) => {
   if (!id) return false;
-  agregarASetEliminados(STORAGE_KEYS.DELETED_CATALOG_APU, [id]);
-
-  const actual = await getMasterCatalog();
-  const lista = actual.filter((x) => x.id !== id);
-  localStorage.setItem(STORAGE_KEYS.CATALOGO_APU, JSON.stringify(lista));
 
   try {
-    await deleteDoc(doc(db, 'masterCatalog', id)).catch(() => {});
+    await deleteDoc(doc(db, 'masterCatalog', id));
   } catch (err) {
-    console.warn(err);
+    throw formatFirestoreDeleteError(err, 'la partida del catálogo maestro');
+  }
+
+  try {
+    const guardados = JSON.parse(localStorage.getItem(STORAGE_KEYS.CATALOGO_APU) || '[]');
+    if (Array.isArray(guardados)) {
+      const lista = guardados.filter((x) => x && x.id !== id);
+      localStorage.setItem(STORAGE_KEYS.CATALOGO_APU, JSON.stringify(lista));
+    }
+  } catch {
+    // Ignorar error de cuota
   }
   return true;
 };
@@ -656,35 +640,33 @@ export const deleteMasterCatalogItem = async (id) => {
 export const INITIAL_BUDGETS_SEED = [];
 
 export const getBudgets = async () => {
-  const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_BUDGETS);
   const mapa = new Map();
+  let leyoNube = false;
 
   try {
-    const snapBudgets = await getDocs(collection(db, 'budgets')).catch(() => null);
-
-    if (snapBudgets) {
-      snapBudgets.forEach((d) => {
-        const data = d.data() || {};
-        if (!eliminados.has(d.id) && !(data.id && eliminados.has(data.id))) {
-          mapa.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
-        }
-      });
-    }
+    const snapBudgets = await getDocs(collection(db, 'budgets'));
+    leyoNube = true;
+    snapBudgets.forEach((d) => {
+      const data = d.data() || {};
+      mapa.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
+    });
   } catch (err) {
     console.warn('Usando caché local de propuestas:', err);
   }
 
-  try {
-    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.PRESUPUESTOS) || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (loc && loc.id && !eliminados.has(loc.id) && !mapa.has(loc.id)) {
-          mapa.set(loc.id, loc);
-        }
-      });
+  if (!leyoNube) {
+    try {
+      const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.PRESUPUESTOS) || '[]');
+      if (Array.isArray(locales)) {
+        locales.forEach((loc) => {
+          if (loc && loc.id && !mapa.has(loc.id)) {
+            mapa.set(loc.id, loc);
+          }
+        });
+      }
+    } catch {
+      // Fallback vacío
     }
-  } catch {
-    // Fallback vacío
   }
 
   const lista = Array.from(mapa.values());
@@ -704,15 +686,6 @@ export const createBudget = async (budgetData) => {
     createdAt: budgetData.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
-
-  const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_BUDGETS);
-  if (eliminados.has(docId)) {
-    eliminados.delete(docId);
-    localStorage.setItem(
-      STORAGE_KEYS.DELETED_BUDGETS,
-      JSON.stringify(Array.from(eliminados))
-    );
-  }
 
   try {
     await setDoc(doc(db, 'budgets', docId), nuevo);
@@ -757,35 +730,36 @@ export const updateBudgetStatus = async (id, status, extra = {}) => {
 
 export const deleteBudget = async (id) => {
   if (!id) return false;
-  agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [id]);
 
   const actuales = await getBudgets();
   const objetivo = actuales.find((b) => b.id === id);
-  const filtrados = actuales.filter((b) => b.id !== id);
-  localStorage.setItem(STORAGE_KEYS.PRESUPUESTOS, JSON.stringify(filtrados));
 
   try {
-    await deleteDoc(doc(db, 'budgets', id)).catch(() => {});
+    await deleteDoc(doc(db, 'budgets', id));
 
     const snapB = await getDocs(collection(db, 'budgets')).catch(() => null);
-    const promesas = [];
     if (snapB) {
+      const promesas = [];
       snapB.forEach((d) => {
+        if (d.id === id) return;
         const data = d.data() || {};
         if (
-          d.id === id ||
           data.id === id ||
           (objetivo?.codigo && data.codigo === objetivo.codigo)
         ) {
-          agregarASetEliminados(STORAGE_KEYS.DELETED_BUDGETS, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'budgets', d.id)).catch(() => {}));
+          promesas.push(deleteDoc(doc(db, 'budgets', d.id)));
         }
       });
+      if (promesas.length > 0) {
+        await Promise.all(promesas);
+      }
     }
-    await Promise.all(promesas);
   } catch (err) {
-    console.warn('Eliminando propuesta en caché local:', err);
+    throw formatFirestoreDeleteError(err, 'el presupuesto');
   }
+
+  const filtrados = actuales.filter((b) => b.id !== id);
+  localStorage.setItem(STORAGE_KEYS.PRESUPUESTOS, JSON.stringify(filtrados));
 
   return true;
 };
@@ -869,31 +843,32 @@ export const convertBudgetToWorkOrder = async (budget) => {
 export const INITIAL_CORP_DOCS_SEED = [];
 
 export const getCorporateDocuments = async () => {
-  const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_CORP_DOCS);
   const mapa = new Map();
+  let leyoNube = false;
 
   try {
     const snap = await getDocs(collection(db, 'corporateDocuments'));
+    leyoNube = true;
     snap.forEach((d) => {
-      if (!eliminados.has(d.id)) {
-        mapa.set(d.id, { ...d.data(), id: d.id });
-      }
+      mapa.set(d.id, { ...d.data(), id: d.id });
     });
   } catch (err) {
     console.warn('Leyendo informes y cartas corporativas desde caché local:', err);
   }
 
-  try {
-    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.CORP_DOCS) || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (loc && loc.id && !eliminados.has(loc.id) && !mapa.has(loc.id)) {
-          mapa.set(loc.id, loc);
-        }
-      });
+  if (!leyoNube) {
+    try {
+      const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.CORP_DOCS) || '[]');
+      if (Array.isArray(locales)) {
+        locales.forEach((loc) => {
+          if (loc && loc.id && !mapa.has(loc.id)) {
+            mapa.set(loc.id, loc);
+          }
+        });
+      }
+    } catch {
+      // Fallback vacío
     }
-  } catch {
-    // Fallback vacío
   }
 
   const lista = Array.from(mapa.values());
@@ -927,16 +902,21 @@ export const saveCorporateDocument = async (docData) => {
 
 export const deleteCorporateDocument = async (id) => {
   if (!id) return false;
-  agregarASetEliminados(STORAGE_KEYS.DELETED_CORP_DOCS, [id]);
-
-  const actuales = await getCorporateDocuments();
-  const filtrados = actuales.filter((d) => d.id !== id);
-  localStorage.setItem(STORAGE_KEYS.CORP_DOCS, JSON.stringify(filtrados));
 
   try {
-    await deleteDoc(doc(db, 'corporateDocuments', id)).catch(() => {});
+    await deleteDoc(doc(db, 'corporateDocuments', id));
   } catch (err) {
-    console.warn(err);
+    throw formatFirestoreDeleteError(err, 'el documento corporativo');
+  }
+
+  try {
+    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.CORP_DOCS) || '[]');
+    if (Array.isArray(locales)) {
+      const filtrados = locales.filter((d) => d && d.id !== id);
+      localStorage.setItem(STORAGE_KEYS.CORP_DOCS, JSON.stringify(filtrados));
+    }
+  } catch {
+    // Ignorar error de cuota
   }
   return true;
 };
@@ -945,14 +925,13 @@ export const deleteCorporateDocument = async (id) => {
 // 6. TRANSACCIONES LEGACY EN CACHÉ LOCAL (COLECCIÓN REMOTA CERRADA EN ZERO-TRUST)
 // ============================================================================
 export const getTransactions = async () => {
-  const eliminados = obtenerSetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS);
   const mapa = new Map();
 
   try {
     const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.TRANSACCIONES) || '[]');
     if (Array.isArray(locales)) {
       locales.forEach((t) => {
-        if (t && t.id && !eliminados.has(t.id) && !mapa.has(t.id)) {
+        if (t && t.id && !LEGACY_SEED_TRX_IDS.has(t.id) && !mapa.has(t.id)) {
           mapa.set(t.id, t);
         }
       });
@@ -1066,7 +1045,6 @@ export const updateTransaction = async (id, updates) => {
 
 export const deleteTransaction = async (id) => {
   if (!id) return false;
-  agregarASetEliminados(STORAGE_KEYS.DELETED_TRANSACTIONS, [id, 'trx-001', 'trx-002']);
 
   const actuales = await getTransactions();
   const objetivo = actuales.find((t) => t.id === id);
@@ -1083,15 +1061,15 @@ export const deleteTransaction = async (id) => {
 
 // ============================================================================
 // 7. VALORIZACIÓN EN TIEMPO REAL DE MATERIALES, REPUESTOS Y HERRAMIENTAS (MÓDULO 8)
+// Fuente canónica: `kardexItems` (respaldo solo-lectura de `inventory` para históricos)
 // ============================================================================
 export const getKardexValuationSummary = async () => {
-  const eliminadosKardex = obtenerSetEliminados(STORAGE_KEYS.DELETED_KARDEX);
-  ['rep-001', 'rep-002', 'rep-003'].forEach((seedId) => eliminadosKardex.add(seedId));
-
   const mapaItems = new Map();
+  let snapKdx = null;
+  let snapInv = null;
 
   try {
-    const [snapKdx, snapInv] = await Promise.all([
+    [snapKdx, snapInv] = await Promise.all([
       getDocs(collection(db, 'kardexItems')).catch(() => null),
       getDocs(collection(db, 'inventory')).catch(() => null)
     ]);
@@ -1099,7 +1077,7 @@ export const getKardexValuationSummary = async () => {
     if (snapKdx) {
       snapKdx.forEach((d) => {
         const data = d.data() || {};
-        if (!eliminadosKardex.has(d.id) && !(data.id && eliminadosKardex.has(data.id))) {
+        if (!LEGACY_SEED_KARDEX_IDS.has(d.id) && !(data.id && LEGACY_SEED_KARDEX_IDS.has(data.id))) {
           mapaItems.set(d.id, { ...data, id: d.id });
         }
       });
@@ -1108,8 +1086,8 @@ export const getKardexValuationSummary = async () => {
       snapInv.forEach((d) => {
         const data = d.data() || {};
         if (
-          !eliminadosKardex.has(d.id) &&
-          !(data.id && eliminadosKardex.has(data.id)) &&
+          !LEGACY_SEED_KARDEX_IDS.has(d.id) &&
+          !(data.id && LEGACY_SEED_KARDEX_IDS.has(data.id)) &&
           !mapaItems.has(d.id)
         ) {
           mapaItems.set(d.id, { ...data, id: d.id });
@@ -1120,18 +1098,20 @@ export const getKardexValuationSummary = async () => {
     // Fallback local
   }
 
-  try {
-    const localesV1 = JSON.parse(localStorage.getItem(STORAGE_KEYS.KARDEX) || '[]');
-    const localesV2 = JSON.parse(localStorage.getItem(STORAGE_KEYS.KARDEX_V2) || '[]');
-    [...(Array.isArray(localesV2) ? localesV2 : []), ...(Array.isArray(localesV1) ? localesV1 : [])].forEach(
-      (loc) => {
-        if (loc && loc.id && !eliminadosKardex.has(loc.id) && !mapaItems.has(loc.id)) {
-          mapaItems.set(loc.id, loc);
+  if (!snapKdx && !snapInv) {
+    try {
+      const localesV1 = JSON.parse(localStorage.getItem(STORAGE_KEYS.KARDEX) || '[]');
+      const localesV2 = JSON.parse(localStorage.getItem(STORAGE_KEYS.KARDEX_V2) || '[]');
+      [...(Array.isArray(localesV2) ? localesV2 : []), ...(Array.isArray(localesV1) ? localesV1 : [])].forEach(
+        (loc) => {
+          if (loc && loc.id && !LEGACY_SEED_KARDEX_IDS.has(loc.id) && !mapaItems.has(loc.id)) {
+            mapaItems.set(loc.id, loc);
+          }
         }
-      }
-    );
-  } catch {
-    // Fallback vacío
+      );
+    } catch {
+      // Fallback vacío
+    }
   }
 
   const items = Array.from(mapaItems.values());
@@ -1155,20 +1135,22 @@ export const getKardexValuationSummary = async () => {
 
 export const deleteKardexItem = async (id) => {
   if (!id) return false;
-  agregarASetEliminados(STORAGE_KEYS.DELETED_KARDEX, [id]);
-
-  const resumen = await getKardexValuationSummary();
-  const filtrados = (resumen.items || []).filter((i) => i.id !== id);
-  localStorage.setItem(STORAGE_KEYS.KARDEX, JSON.stringify(filtrados));
-  localStorage.setItem(STORAGE_KEYS.KARDEX_V2, JSON.stringify(filtrados));
 
   try {
-    await Promise.all([
-      deleteDoc(doc(db, 'kardexItems', id)).catch(() => {}),
-      deleteDoc(doc(db, 'inventory', id)).catch(() => {})
-    ]);
+    await deleteDoc(doc(db, 'kardexItems', id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'el ítem del Kardex');
+  }
+
+  try {
+    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.KARDEX_V2) || '[]');
+    if (Array.isArray(locales)) {
+      const filtrados = locales.filter((i) => i && i.id !== id);
+      localStorage.setItem(STORAGE_KEYS.KARDEX, JSON.stringify(filtrados));
+      localStorage.setItem(STORAGE_KEYS.KARDEX_V2, JSON.stringify(filtrados));
+    }
   } catch {
-    // Ignorar
+    // Ignorar error de cuota
   }
   return true;
 };

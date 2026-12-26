@@ -13,6 +13,7 @@ import {
 import { getEquipment, getZones } from '../../services/assetsService';
 import { getWorkOrders } from '../../services/maintenanceService';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import {
   canUserConvertTicketToOt,
   canUserDeleteTicket,
@@ -32,9 +33,7 @@ import {
 } from './helpdeskViewModel';
 
 const TICKETS_CACHE_KEY = 'igc_helpdesk_tickets_v1';
-const DELETED_TICKETS_CACHE_KEY = 'igc_deleted_tickets_ids';
 const WORKORDERS_CACHE_KEY = 'igc_workorders_cache';
-const DELETED_WORKORDERS_CACHE_KEY = 'igc_deleted_workorders_ids';
 
 export interface HelpdeskWorkspaceBundle {
   tickets: Array<Record<string, unknown>>;
@@ -97,19 +96,6 @@ export interface EscalateTicketResult {
   updatedTicket: Record<string, unknown>;
 }
 
-function readLocalIdSet(storageKey: string): Set<string> {
-  if (typeof window === 'undefined') return new Set<string>();
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return new Set<string>();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set<string>();
-    return new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean));
-  } catch {
-    return new Set<string>();
-  }
-}
-
 function formatCaracasHHMM(date = new Date()): string {
   try {
     const parts = new Intl.DateTimeFormat('en-GB', {
@@ -143,12 +129,6 @@ function syncTicketLocalCache(
         (item) => String(item?.id || '') !== deletedTicketId
       );
       window.localStorage.setItem(TICKETS_CACHE_KEY, JSON.stringify(nextList));
-      const deletedSet = readLocalIdSet(DELETED_TICKETS_CACHE_KEY);
-      deletedSet.add(deletedTicketId);
-      window.localStorage.setItem(
-        DELETED_TICKETS_CACHE_KEY,
-        JSON.stringify(Array.from(deletedSet))
-      );
       return;
     }
 
@@ -159,14 +139,6 @@ function syncTicketLocalCache(
         ...safeList.filter((item) => String(item?.id || '') !== cleanId)
       ];
       window.localStorage.setItem(TICKETS_CACHE_KEY, JSON.stringify(nextList));
-      const deletedSet = readLocalIdSet(DELETED_TICKETS_CACHE_KEY);
-      if (deletedSet.has(cleanId)) {
-        deletedSet.delete(cleanId);
-        window.localStorage.setItem(
-          DELETED_TICKETS_CACHE_KEY,
-          JSON.stringify(Array.from(deletedSet))
-        );
-      }
     }
   } catch {
     // Ignorar errores de cuota en localStorage
@@ -226,26 +198,23 @@ async function fetchDirectoryStaffSafe(): Promise<
 async function fetchWorkOrdersTolerant(): Promise<
   Array<Record<string, unknown>>
 > {
-  const deletedIds = readLocalIdSet(DELETED_WORKORDERS_CACHE_KEY);
   const byId = new Map<string, Record<string, unknown>>();
 
   try {
     const snap = await getDocs(collection(db, 'workOrders'));
     snap.forEach((docSnap) => {
-      if (!deletedIds.has(docSnap.id)) {
-        byId.set(docSnap.id, {
-          ...docSnap.data(),
-          id: docSnap.id,
-          _firestoreId: docSnap.id
-        });
-      }
+      byId.set(docSnap.id, {
+        ...docSnap.data(),
+        id: docSnap.id,
+        _firestoreId: docSnap.id
+      });
     });
   } catch {
     const fallback = await getWorkOrders().catch(() => []);
     if (Array.isArray(fallback)) {
       for (const item of fallback) {
         const cleanId = String(item?.id || '').trim();
-        if (cleanId && !deletedIds.has(cleanId) && !byId.has(cleanId)) {
+        if (cleanId && !byId.has(cleanId)) {
           byId.set(cleanId, item);
         }
       }
@@ -256,7 +225,6 @@ async function fetchWorkOrdersTolerant(): Promise<
 }
 
 async function fetchTicketsTolerant(): Promise<Array<Record<string, unknown>>> {
-  const deletedIds = readLocalIdSet(DELETED_TICKETS_CACHE_KEY);
   const byId = new Map<string, Record<string, unknown>>();
 
   const [helpdeskSnap, qrIncomingSnap] = await Promise.all([
@@ -266,20 +234,18 @@ async function fetchTicketsTolerant(): Promise<Array<Record<string, unknown>>> {
 
   if (helpdeskSnap) {
     helpdeskSnap.forEach((docSnap) => {
-      if (!deletedIds.has(docSnap.id)) {
-        byId.set(docSnap.id, {
-          ...docSnap.data(),
-          id: docSnap.id,
-          _firestoreId: docSnap.id,
-          _sourceCollection: 'helpdeskTickets'
-        });
-      }
+      byId.set(docSnap.id, {
+        ...docSnap.data(),
+        id: docSnap.id,
+        _firestoreId: docSnap.id,
+        _sourceCollection: 'helpdeskTickets'
+      });
     });
   }
 
   if (qrIncomingSnap) {
     qrIncomingSnap.forEach((docSnap) => {
-      if (!deletedIds.has(docSnap.id) && !byId.has(docSnap.id)) {
+      if (!byId.has(docSnap.id)) {
         byId.set(docSnap.id, {
           ...docSnap.data(),
           id: docSnap.id,
@@ -290,14 +256,14 @@ async function fetchTicketsTolerant(): Promise<Array<Record<string, unknown>>> {
     });
   }
 
-  if (byId.size === 0 && typeof window !== 'undefined') {
+  if (!helpdeskSnap && !qrIncomingSnap && typeof window !== 'undefined') {
     try {
       const localRaw = window.localStorage.getItem(TICKETS_CACHE_KEY);
       const localList = localRaw ? JSON.parse(localRaw) : [];
       if (Array.isArray(localList)) {
         for (const loc of localList) {
           const cleanId = String(loc?.id || '').trim();
-          if (cleanId && !deletedIds.has(cleanId) && !byId.has(cleanId)) {
+          if (cleanId && !byId.has(cleanId)) {
             byId.set(cleanId, {
               ...loc,
               _sourceCollection:
@@ -853,7 +819,12 @@ export async function deleteTicketRecord(
       ? 'tickets_qr_entrantes'
       : 'helpdeskTickets';
 
-  await deleteDoc(doc(db, targetCollection, ticket.id));
+  try {
+    await deleteDoc(doc(db, targetCollection, ticket.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'el ticket de soporte');
+  }
+
   syncTicketLocalCache(null, ticket.id);
 
   const auditFn = registrarAuditoriaBorrado as unknown as (
@@ -869,5 +840,5 @@ export async function deleteTicketRecord(
       motivo || 'Depuración autorizada'
     ).trim()}`,
     usuario: usuarioActivo || null
-  });
+  }).catch(() => null);
 }

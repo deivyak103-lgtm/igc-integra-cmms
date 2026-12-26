@@ -7,12 +7,11 @@ import {
   deleteDoc,
   doc
 } from 'firebase/firestore';
+import { formatFirestoreDeleteError } from '../shared/lib/firestoreDeleteError';
 
 const STORAGE_KEYS = {
   ZONES: 'igc_zones_cache',
-  EQUIPMENT: 'igc_equipment_cache',
-  DELETED_ZONES: 'igc_deleted_zones_ids',
-  DELETED_EQUIPMENT: 'igc_deleted_equipment_ids'
+  EQUIPMENT: 'igc_equipment_cache'
 };
 
 // Purga preventiva de claves legacy de usuarios/contraseñas en localStorage (Zero-Trust)
@@ -33,27 +32,6 @@ syncCorporateCEOEmail();
 // 1. CATÁLOGO DE REFERENCIA (EXPORTADO POR COMPATIBILIDAD, SIN RE-INYECCIÓN)
 // ============================================================================
 export const INITIAL_ZONES_SEED = [];
-
-const obtenerListaNegraIds = (storageKey) => {
-  try {
-    const arr = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
-};
-
-const guardarEnListaNegraIds = (storageKey, idsNuevos = []) => {
-  try {
-    const actual = obtenerListaNegraIds(storageKey);
-    idsNuevos.forEach((id) => {
-      if (id) actual.add(String(id));
-    });
-    localStorage.setItem(storageKey, JSON.stringify(Array.from(actual)));
-  } catch {
-    // Ignorar error de storage
-  }
-};
 
 // Normalizador seguro que preserva siempre el ID real de Firestore
 const normalizarNodoZona = (z = {}, idForzado = null) => {
@@ -79,53 +57,45 @@ const normalizarNodoZona = (z = {}, idForzado = null) => {
 };
 
 // ============================================================================
-// LECTURA DE ZONAS CON ID DE FIREBASE INTACTO Y FILTRO DE LISTA NEGRA
+// LECTURA DE ZONAS CON ID DE FIREBASE INTACTO Y FALLBACK OFFLINE
 // ============================================================================
 export const getZones = async () => {
-  const idsEliminados = obtenerListaNegraIds(STORAGE_KEYS.DELETED_ZONES);
   const mapaUnico = new Map();
+  let leyoNube = false;
 
   try {
-    const snapZones = await getDocs(collection(db, 'zones')).catch(() => null);
-
-    if (snapZones) {
-      snapZones.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          !idsEliminados.has(d.id) &&
-          !(data.id && idsEliminados.has(data.id)) &&
-          !(data.codigo && idsEliminados.has(`CODE_${data.codigo}`))
-        ) {
-          // CRÍTICO: Pasamos d.id como idForzado para que data.id="" nunca borre el ID real de Firebase
-          mapaUnico.set(d.id, normalizarNodoZona({ ...data, id: d.id }, d.id));
-        }
-      });
-    }
+    const snapZones = await getDocs(collection(db, 'zones'));
+    leyoNube = true;
+    snapZones.forEach((d) => {
+      const data = d.data() || {};
+      // CRÍTICO: Pasamos d.id como idForzado para que data.id="" nunca borre el ID real de Firebase
+      mapaUnico.set(d.id, normalizarNodoZona({ ...data, id: d.id }, d.id));
+    });
   } catch (err) {
     console.warn('Leyendo árbol de localizaciones desde caché local:', err);
   }
 
-  try {
-    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.ZONES) || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (
-          loc &&
-          loc.id &&
-          !idsEliminados.has(loc.id) &&
-          !(loc.codigo && idsEliminados.has(`CODE_${loc.codigo}`)) &&
-          !mapaUnico.has(loc.id)
-        ) {
-          mapaUnico.set(loc.id, normalizarNodoZona(loc, loc.id));
-        }
-      });
+  if (!leyoNube) {
+    try {
+      const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.ZONES) || '[]');
+      if (Array.isArray(locales)) {
+        locales.forEach((loc) => {
+          if (loc && loc.id && !mapaUnico.has(loc.id)) {
+            mapaUnico.set(loc.id, normalizarNodoZona(loc, loc.id));
+          }
+        });
+      }
+    } catch {
+      // Fallback vacío
     }
-  } catch {
-    // Fallback vacío
   }
 
   const listaFinal = Array.from(mapaUnico.values());
-  localStorage.setItem(STORAGE_KEYS.ZONES, JSON.stringify(listaFinal));
+  try {
+    localStorage.setItem(STORAGE_KEYS.ZONES, JSON.stringify(listaFinal));
+  } catch {
+    // Ignorar error de cuota
+  }
   return listaFinal;
 };
 
@@ -156,15 +126,6 @@ export const createZone = async (zoneData) => {
       updatedAt: new Date().toISOString()
     },
     nuevoId
-  );
-
-  // Si este ID o Código estuvo antes en lista de eliminados, liberarlo
-  const eliminados = obtenerListaNegraIds(STORAGE_KEYS.DELETED_ZONES);
-  eliminados.delete(nuevoId);
-  eliminados.delete(`CODE_${codigoLimpio}`);
-  localStorage.setItem(
-    STORAGE_KEYS.DELETED_ZONES,
-    JSON.stringify(Array.from(eliminados))
   );
 
   try {
@@ -212,7 +173,7 @@ export const updateZone = async (id, updates) => {
   return datosActualizados;
 };
 
-// Eliminación real en cascada (Borra la sede/área y todas sus sub-áreas en Firebase y LocalStorage)
+// Eliminación real en cascada (Borra la sede/área y todas sus sub-áreas en Cloud Firestore antes de actualizar caché local)
 export const deleteZone = async (id) => {
   if (!id) return false;
   const actuales = await getZones();
@@ -235,41 +196,41 @@ export const deleteZone = async (id) => {
   }
 
   const listaIdsBorrar = Array.from(idsAEliminar);
-  const listaCodigosNegra = Array.from(codigosAEliminar).map((c) => `CODE_${c}`);
-  guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [
-    ...listaIdsBorrar,
-    ...listaCodigosNegra
-  ]);
-
-  const filtradas = actuales.filter((z) => !idsAEliminar.has(z.id));
-  localStorage.setItem(STORAGE_KEYS.ZONES, JSON.stringify(filtradas));
 
   try {
     for (const idBorrar of listaIdsBorrar) {
-      await deleteDoc(doc(db, 'zones', idBorrar)).catch(() => {});
+      await deleteDoc(doc(db, 'zones', idBorrar));
     }
 
-    // Barrer Firebase por si algún documento tenía id interno vacío pero coincide con el código o parentId
     const snapZ = await getDocs(collection(db, 'zones')).catch(() => null);
-    const promesas = [];
     if (snapZ) {
+      const promesas = [];
       snapZ.forEach((d) => {
+        if (idsAEliminar.has(d.id)) return;
         const data = d.data() || {};
         if (
-          idsAEliminar.has(d.id) ||
           (data.id && idsAEliminar.has(data.id)) ||
           (data.parentId && idsAEliminar.has(data.parentId)) ||
           (data.sedeId && idsAEliminar.has(data.sedeId)) ||
           (data.codigo && codigosAEliminar.has(data.codigo))
         ) {
-          guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'zones', d.id)).catch(() => {}));
+          idsAEliminar.add(d.id);
+          promesas.push(deleteDoc(doc(db, 'zones', d.id)));
         }
       });
+      if (promesas.length > 0) {
+        await Promise.all(promesas);
+      }
     }
-    await Promise.all(promesas);
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'la sede o localización');
+  }
+
+  const filtradas = actuales.filter((z) => !idsAEliminar.has(z.id));
+  try {
+    localStorage.setItem(STORAGE_KEYS.ZONES, JSON.stringify(filtradas));
   } catch {
-    // Continuar
+    // Ignorar error de cuota
   }
 
   return true;
@@ -355,40 +316,42 @@ export const buildZoneHierarchyTree = (zones = [], filtroSedeId = 'TODAS') => {
 export const INITIAL_EQUIPMENT_SEED = [];
 
 export const getEquipment = async () => {
-  const idsEliminados = obtenerListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT);
   const mapaEquipos = new Map();
+  let leyoNube = false;
 
   try {
-    const snapEquipment = await getDocs(collection(db, 'equipment')).catch(() => null);
-
-    if (snapEquipment) {
-      snapEquipment.forEach((d) => {
-        const data = d.data() || {};
-        if (!idsEliminados.has(d.id) && !(data.id && idsEliminados.has(data.id))) {
-          // CRÍTICO: id: d.id va DESPUÉS de ...data para que jamás quede vacío
-          mapaEquipos.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
-        }
-      });
-    }
+    const snapEquipment = await getDocs(collection(db, 'equipment'));
+    leyoNube = true;
+    snapEquipment.forEach((d) => {
+      const data = d.data() || {};
+      // CRÍTICO: id: d.id va DESPUÉS de ...data para que jamás quede vacío
+      mapaEquipos.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
+    });
   } catch (err) {
     console.warn('Leyendo activos desde almacenamiento local:', err);
   }
 
-  try {
-    const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.EQUIPMENT) || '[]');
-    if (Array.isArray(locales)) {
-      locales.forEach((loc) => {
-        if (loc && loc.id && !idsEliminados.has(loc.id) && !mapaEquipos.has(loc.id)) {
-          mapaEquipos.set(loc.id, loc);
-        }
-      });
+  if (!leyoNube) {
+    try {
+      const locales = JSON.parse(localStorage.getItem(STORAGE_KEYS.EQUIPMENT) || '[]');
+      if (Array.isArray(locales)) {
+        locales.forEach((loc) => {
+          if (loc && loc.id && !mapaEquipos.has(loc.id)) {
+            mapaEquipos.set(loc.id, loc);
+          }
+        });
+      }
+    } catch {
+      // Fallback vacío
     }
-  } catch {
-    // Fallback vacío
   }
 
   const listaFinal = Array.from(mapaEquipos.values());
-  localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(listaFinal));
+  try {
+    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(listaFinal));
+  } catch {
+    // Ignorar error de cuota
+  }
   return listaFinal;
 };
 
@@ -421,15 +384,6 @@ export const createEquipment = async (eqData) => {
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
-
-  const eliminados = obtenerListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT);
-  if (eliminados.has(idDoc)) {
-    eliminados.delete(idDoc);
-    localStorage.setItem(
-      STORAGE_KEYS.DELETED_EQUIPMENT,
-      JSON.stringify(Array.from(eliminados))
-    );
-  }
 
   try {
     await setDoc(doc(db, 'equipment', idDoc), nuevo);
@@ -466,34 +420,39 @@ export const updateEquipment = async (id, updates) => {
 
 export const deleteEquipment = async (id) => {
   if (!id) return false;
-  guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [id]);
 
   const actuales = await getEquipment();
   const objetivo = actuales.find((e) => e.id === id);
-  const filtrados = actuales.filter((e) => e.id !== id);
-  localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(filtrados));
 
   try {
-    await deleteDoc(doc(db, 'equipment', id)).catch(() => {});
+    await deleteDoc(doc(db, 'equipment', id));
 
     const snapEq = await getDocs(collection(db, 'equipment')).catch(() => null);
-    const promesas = [];
     if (snapEq) {
+      const promesas = [];
       snapEq.forEach((d) => {
+        if (d.id === id) return;
         const data = d.data() || {};
         if (
-          d.id === id ||
           data.id === id ||
           (objetivo?.codigo && data.codigo === objetivo.codigo)
         ) {
-          guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'equipment', d.id)).catch(() => {}));
+          promesas.push(deleteDoc(doc(db, 'equipment', d.id)));
         }
       });
+      if (promesas.length > 0) {
+        await Promise.all(promesas);
+      }
     }
-    await Promise.all(promesas);
   } catch (err) {
-    console.warn('Eliminando equipo en caché local:', err);
+    throw formatFirestoreDeleteError(err, 'el activo tecnológico');
+  }
+
+  const filtrados = actuales.filter((e) => e.id !== id);
+  try {
+    localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(filtrados));
+  } catch {
+    // Ignorar error de cuota
   }
 
   return true;

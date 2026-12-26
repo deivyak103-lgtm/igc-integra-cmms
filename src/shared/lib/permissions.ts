@@ -9,6 +9,11 @@ export const ROLES_SISTEMA = [
   'AUDITOR_CLIENTE'
 ] as const;
 
+export const CEO_MASTER_EMAILS: readonly string[] = [
+  'deivy.melendez@igcintegra.com',
+  'admin@igcintegra.com'
+];
+
 export type SystemRole = (typeof ROLES_SISTEMA)[number];
 
 export const REVOKED_USER_STATES = ['SUSPENDIDO', 'INACTIVO', 'RECHAZADO'] as const;

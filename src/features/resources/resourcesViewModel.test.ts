@@ -16,7 +16,8 @@ import {
   filterStaffRecords,
   filterSuppliers,
   generateNextKardexSku,
-  generateNextSupplierCode
+  generateNextSupplierCode,
+  mergeCanonicalKardexAndLegacyInventory
 } from './resourcesViewModel';
 
 describe('resourcesViewModel', () => {
@@ -295,5 +296,28 @@ describe('resourcesViewModel', () => {
 
     expect(generateNextSupplierCode([])).toBe('PROV-001');
     expect(generateNextSupplierCode([{ codigo: 'PROV-014' }])).toBe('PROV-015');
+  });
+
+  it('consolida fuente única kardexItems priorizando kardexItems sobre inventory histórico y filtrando semillas legacy', () => {
+    const primaryKardex = [
+      { id: 'kdx_shared', codigo: 'KDX-001', nombre: 'Filtro HEPA (Canónico)', stockActual: 9 },
+      { id: 'rep-001', codigo: 'SEED-1', nombre: 'Semilla descartada', stockActual: 99 }
+    ];
+    const historicalInventory = [
+      { id: 'kdx_shared', codigo: 'KDX-001', nombre: 'Filtro HEPA (Obsoleto)', stockActual: 2 },
+      { id: 'inv_legacy_only', codigo: 'KDX-055', nombre: 'Válvula Check Cobre 1"', stockActual: 4 },
+      { id: 'rep-002', codigo: 'SEED-2', nombre: 'Semilla inventario descartada', stockActual: 10 }
+    ];
+
+    const merged = mergeCanonicalKardexAndLegacyInventory(primaryKardex, historicalInventory);
+    expect(merged).toHaveLength(2);
+
+    const shared = merged.find((item) => item.id === 'kdx_shared');
+    expect(shared?.stockActual).toBe(9);
+    expect(shared?.nombre).toBe('Filtro HEPA (Canónico)');
+
+    const legacyPreserved = merged.find((item) => item.id === 'inv_legacy_only');
+    expect(legacyPreserved?.stockActual).toBe(4);
+    expect(legacyPreserved?.codigo).toBe('KDX-055');
   });
 });

@@ -11,6 +11,7 @@ import {
   linkPlanToTargets
 } from '../../services/maintenanceService';
 import { registrarAuditoriaBorrado } from '../../shared/lib/auditLogger';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import {
   calculateNextDueDateISO,
   deduplicatePreventiveSpecialties,
@@ -39,9 +40,7 @@ import {
 } from './preventiveViewModel';
 
 const PREVENTIVE_CACHE_KEY = 'igc_preventive_cache';
-const DELETED_PLANS_CACHE_KEY = 'igc_deleted_preventive_ids';
 const WORKORDERS_CACHE_KEY = 'igc_workorders_cache';
-const DELETED_WORKORDERS_CACHE_KEY = 'igc_deleted_workorders_ids';
 
 export interface PreventiveWorkspaceBundle {
   plans: RawPreventivePlanDocument[];
@@ -92,19 +91,6 @@ export interface TriggerPreventiveOtResult {
   updatedPlan: RawPreventivePlanDocument;
 }
 
-function readJsonIdSet(storageKey: string): Set<string> {
-  if (typeof window === 'undefined') return new Set<string>();
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return new Set<string>();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set<string>();
-    return new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean));
-  } catch {
-    return new Set<string>();
-  }
-}
-
 function syncPreventiveLocalCache(
   upsertedPlan: RawPreventivePlanDocument | null,
   deletedPlanId?: string
@@ -118,12 +104,6 @@ function syncPreventiveLocalCache(
     if (deletedPlanId) {
       const nextList = safeList.filter((p) => String(p?.id || '') !== deletedPlanId);
       window.localStorage.setItem(PREVENTIVE_CACHE_KEY, JSON.stringify(nextList));
-      const deletedSet = readJsonIdSet(DELETED_PLANS_CACHE_KEY);
-      deletedSet.add(deletedPlanId);
-      window.localStorage.setItem(
-        DELETED_PLANS_CACHE_KEY,
-        JSON.stringify(Array.from(deletedSet))
-      );
       return;
     }
 
@@ -134,15 +114,6 @@ function syncPreventiveLocalCache(
         ...safeList.filter((p) => String(p?.id || '') !== cleanId)
       ];
       window.localStorage.setItem(PREVENTIVE_CACHE_KEY, JSON.stringify(nextList));
-
-      const deletedSet = readJsonIdSet(DELETED_PLANS_CACHE_KEY);
-      if (deletedSet.has(cleanId)) {
-        deletedSet.delete(cleanId);
-        window.localStorage.setItem(
-          DELETED_PLANS_CACHE_KEY,
-          JSON.stringify(Array.from(deletedSet))
-        );
-      }
     }
   } catch {
     // Ignorar fallo de cuota en localStorage
@@ -180,26 +151,23 @@ async function fetchDirectoryStaffSafe(): Promise<PreventiveDirectoryStaffMember
 }
 
 async function fetchWorkOrdersTolerant(): Promise<Array<Record<string, unknown>>> {
-  const deletedIds = readJsonIdSet(DELETED_WORKORDERS_CACHE_KEY);
   const byId = new Map<string, Record<string, unknown>>();
 
   try {
     const snap = await getDocs(collection(db, 'workOrders'));
     snap.forEach((docSnap) => {
-      if (!deletedIds.has(docSnap.id)) {
-        byId.set(docSnap.id, {
-          id: docSnap.id,
-          _firestoreId: docSnap.id,
-          ...docSnap.data()
-        });
-      }
+      byId.set(docSnap.id, {
+        id: docSnap.id,
+        _firestoreId: docSnap.id,
+        ...docSnap.data()
+      });
     });
   } catch {
     const fallback = await getWorkOrders().catch(() => []);
     if (Array.isArray(fallback)) {
       for (const item of fallback) {
         const cleanId = String(item?.id || '').trim();
-        if (cleanId && !deletedIds.has(cleanId) && !byId.has(cleanId)) {
+        if (cleanId && !byId.has(cleanId)) {
           byId.set(cleanId, item);
         }
       }
@@ -283,9 +251,8 @@ export async function fetchPreventiveWorkspaceBundle(
     fetchPreventiveSpecialtiesCatalogSafe()
   ]);
 
-  const deletedPlans = readJsonIdSet(DELETED_PLANS_CACHE_KEY);
   const plans = (Array.isArray(plansRes) ? plansRes : []).filter(
-    (p) => p && p.id && !deletedPlans.has(String(p.id))
+    (p) => Boolean(p && p.id)
   );
 
   const zones =
@@ -679,7 +646,12 @@ export async function deletePreventivePlanRecord(
     throw new Error('Identificador de plan preventivo inválido.');
   }
 
-  await deleteDoc(doc(db, 'preventivePlans', plan.id));
+  try {
+    await deleteDoc(doc(db, 'preventivePlans', plan.id));
+  } catch (err) {
+    throw formatFirestoreDeleteError(err, 'el plan preventivo');
+  }
+
   syncPreventiveLocalCache(null, plan.id);
 
   const auditFn = registrarAuditoriaBorrado as unknown as (
@@ -695,5 +667,5 @@ export async function deletePreventivePlanRecord(
       motivo || 'Depuración autorizada'
     ).trim()}`,
     usuario: usuarioActivo || null
-  });
+  }).catch(() => null);
 }

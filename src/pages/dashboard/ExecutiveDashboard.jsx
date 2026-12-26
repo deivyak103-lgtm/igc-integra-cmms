@@ -17,6 +17,7 @@ import {
   getKardexValuationSummary,
   deleteKardexItem
 } from '../../services/financeService';
+import { formatFirestoreDeleteError } from '../../shared/lib/firestoreDeleteError';
 import { getEquipment } from '../../services/assetsService';
 
 import {
@@ -200,45 +201,29 @@ export default function ExecutiveDashboard({
         resumenKardex || { items: [], totalItemsCount: 0, valorTotalAlmacenUSD: 0 }
       );
 
-      // Cargar OTs respetando la lista de eliminadas y deduplicando por Folio
-      let idsOtsEliminadas = new Set();
-      try {
-        const arrDelOT = JSON.parse(localStorage.getItem('igc_deleted_workorders_ids') || '[]');
-        if (Array.isArray(arrDelOT)) idsOtsEliminadas = new Set(arrDelOT);
-      } catch {
-        // Ignorar
-      }
-
+      // Cargar OTs desde Cloud Firestore (con fallback offline) y deduplicar por Folio
       const mapaOTsPorId = new Map();
+      let leyoNubeOT = false;
       try {
         const snapOT = await getDocs(collection(db, 'workOrders'));
+        leyoNubeOT = true;
         snapOT.forEach((d) => {
           const data = d.data() || {};
-          if (
-            !idsOtsEliminadas.has(d.id) &&
-            !(data.id && idsOtsEliminadas.has(data.id)) &&
-            !(data.folio && idsOtsEliminadas.has(`FOLIO_${data.folio}`))
-          ) {
-            mapaOTsPorId.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
-          }
+          mapaOTsPorId.set(d.id, { ...data, id: d.id, _firestoreId: d.id });
         });
       } catch {
         // Fallback local
       }
 
-      const otsLocales = JSON.parse(localStorage.getItem('igc_workorders_cache') || '[]');
-      if (Array.isArray(otsLocales)) {
-        otsLocales.forEach((ot) => {
-          if (
-            ot &&
-            ot.id &&
-            !idsOtsEliminadas.has(ot.id) &&
-            !(ot.folio && idsOtsEliminadas.has(`FOLIO_${ot.folio}`)) &&
-            !mapaOTsPorId.has(ot.id)
-          ) {
-            mapaOTsPorId.set(ot.id, ot);
-          }
-        });
+      if (!leyoNubeOT) {
+        const otsLocales = JSON.parse(localStorage.getItem('igc_workorders_cache') || '[]');
+        if (Array.isArray(otsLocales)) {
+          otsLocales.forEach((ot) => {
+            if (ot && ot.id && !mapaOTsPorId.has(ot.id)) {
+              mapaOTsPorId.set(ot.id, ot);
+            }
+          });
+        }
       }
 
       // Deduplicar por Folio
@@ -249,36 +234,34 @@ export default function ExecutiveDashboard({
           mapaOTsPorFolio.set(claveFolio, item);
         }
       }
-      setOrdenesTrabajo(Array.from(mapaOTsPorFolio.values()));
-
-      // Cargar Planes Preventivos respetando eliminados
-      let idsPrevEliminados = new Set();
-      try {
-        const arrDelPr = JSON.parse(localStorage.getItem('igc_deleted_preventive_ids') || '[]');
-        if (Array.isArray(arrDelPr)) idsPrevEliminados = new Set(arrDelPr);
-      } catch {
-        // Ignorar
+      const listaOTsUnicas = Array.from(mapaOTsPorFolio.values());
+      if (leyoNubeOT) {
+        localStorage.setItem('igc_workorders_cache', JSON.stringify(listaOTsUnicas));
       }
+      setOrdenesTrabajo(listaOTsUnicas);
 
+      // Cargar Planes Preventivos desde Cloud Firestore (con fallback offline)
       const mapaPrev = new Map();
+      let leyoNubePr = false;
       try {
         const snapPr = await getDocs(collection(db, 'preventivePlans'));
+        leyoNubePr = true;
         snapPr.forEach((d) => {
           const data = d.data() || {};
-          if (!idsPrevEliminados.has(d.id) && !(data.id && idsPrevEliminados.has(data.id))) {
-            mapaPrev.set(d.id, { ...data, id: d.id });
-          }
+          mapaPrev.set(d.id, { ...data, id: d.id });
         });
       } catch {
         // Fallback local
       }
-      const prevLocales = JSON.parse(localStorage.getItem('igc_preventive_cache') || '[]');
-      if (Array.isArray(prevLocales)) {
-        prevLocales.forEach((p) => {
-          if (p && p.id && !idsPrevEliminados.has(p.id) && !mapaPrev.has(p.id)) {
-            mapaPrev.set(p.id, p);
-          }
-        });
+      if (!leyoNubePr) {
+        const prevLocales = JSON.parse(localStorage.getItem('igc_preventive_cache') || '[]');
+        if (Array.isArray(prevLocales)) {
+          prevLocales.forEach((p) => {
+            if (p && p.id && !mapaPrev.has(p.id)) {
+              mapaPrev.set(p.id, p);
+            }
+          });
+        }
       }
       setPlanesPreventivos(Array.from(mapaPrev.values()));
     } catch (error) {
@@ -726,21 +709,33 @@ export default function ExecutiveDashboard({
     mostrarAlerta(`🗑️ Ítem "${item.nombre || item.codigo}" eliminado del Kardex.`);
   };
 
-  // Eliminar una OT huérfana (como la OT-00104) directamente desde el Drill-Down barriendo id y folio
+  // Eliminar una OT huérfana directamente desde el Drill-Down confirmando primero en Cloud Firestore
   const eliminarOTDesdeDrillDown = async (ot) => {
     if (!window.confirm(`¿Eliminar definitivamente la Orden de Trabajo ${ot.folio || ot.id}?`)) {
       return;
     }
 
     try {
-      const delArr = JSON.parse(localStorage.getItem('igc_deleted_workorders_ids') || '[]');
-      const nuevoSet = new Set(Array.isArray(delArr) ? delArr : []);
-      if (ot.id) nuevoSet.add(ot.id);
-      if (ot._firestoreId) nuevoSet.add(ot._firestoreId);
-      if (ot.folio) nuevoSet.add(`FOLIO_${ot.folio}`);
-      localStorage.setItem('igc_deleted_workorders_ids', JSON.stringify(Array.from(nuevoSet)));
-    } catch {
-      // Ignorar
+      if (ot.id) {
+        await deleteDoc(doc(db, 'workOrders', ot.id));
+      }
+      const snap = await getDocs(collection(db, 'workOrders')).catch(() => null);
+      if (snap) {
+        const promesas = [];
+        snap.forEach((d) => {
+          if (d.id === ot.id) return;
+          const data = d.data() || {};
+          if (data.id === ot.id || (ot.folio && data.folio === ot.folio)) {
+            promesas.push(deleteDoc(doc(db, 'workOrders', d.id)));
+          }
+        });
+        if (promesas.length > 0) {
+          await Promise.all(promesas);
+        }
+      }
+    } catch (err) {
+      toast.error(formatFirestoreDeleteError(err, 'la orden de trabajo').message);
+      return;
     }
 
     const filtradas = ordenesTrabajo.filter(
@@ -749,32 +744,13 @@ export default function ExecutiveDashboard({
     setOrdenesTrabajo(filtradas);
     localStorage.setItem('igc_workorders_cache', JSON.stringify(filtradas));
 
-    try {
-      if (ot.id) {
-        await deleteDoc(doc(db, 'workOrders', ot.id)).catch(() => {});
-      }
-      const snap = await getDocs(collection(db, 'workOrders')).catch(() => null);
-      if (snap) {
-        const promesas = [];
-        snap.forEach((d) => {
-          const data = d.data() || {};
-          if (d.id === ot.id || data.id === ot.id || (ot.folio && data.folio === ot.folio)) {
-            promesas.push(deleteDoc(doc(db, 'workOrders', d.id)).catch(() => {}));
-          }
-        });
-        await Promise.all(promesas);
-      }
-    } catch {
-      // Local
-    }
-
     await ejecutarLogAuditoria({
       modulo: 'Módulo 1 - Auditoría de OTs',
       tipoRegistro: 'Orden de Trabajo Eliminada',
       codigo: ot.folio || ot.id,
       nombre: ot.titulo || 'OT',
       detalle: `Eliminada desde el panel de auditoría ejecutiva`
-    });
+    }).catch(() => {});
 
     mostrarAlerta(`🗑️ Orden ${ot.folio || ot.id} eliminada definitivamente.`);
   };
