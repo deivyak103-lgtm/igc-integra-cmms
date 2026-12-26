@@ -34,15 +34,6 @@ syncCorporateCEOEmail();
 // ============================================================================
 export const INITIAL_ZONES_SEED = [];
 
-const KNOWN_SEED_ZONE_IDS = [
-  'sede-hcc-caracas',
-  'sede-cmc-caracas',
-  'zona-cmc-edif-1',
-  'zona-cmc-piso-2',
-  'zona-cmc-quirofano-1',
-  'zona-cmc-sala-maquinas'
-];
-
 const obtenerListaNegraIds = (storageKey) => {
   try {
     const arr = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -95,10 +86,7 @@ export const getZones = async () => {
   const mapaUnico = new Map();
 
   try {
-    const [snapZones, snapZonasEsp] = await Promise.all([
-      getDocs(collection(db, 'zones')).catch(() => null),
-      getDocs(collection(db, 'zonas')).catch(() => null)
-    ]);
+    const snapZones = await getDocs(collection(db, 'zones')).catch(() => null);
 
     if (snapZones) {
       snapZones.forEach((d) => {
@@ -109,20 +97,6 @@ export const getZones = async () => {
           !(data.codigo && idsEliminados.has(`CODE_${data.codigo}`))
         ) {
           // CRÍTICO: Pasamos d.id como idForzado para que data.id="" nunca borre el ID real de Firebase
-          mapaUnico.set(d.id, normalizarNodoZona({ ...data, id: d.id }, d.id));
-        }
-      });
-    }
-
-    if (snapZonasEsp) {
-      snapZonasEsp.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          !idsEliminados.has(d.id) &&
-          !(data.id && idsEliminados.has(data.id)) &&
-          !(data.codigo && idsEliminados.has(`CODE_${data.codigo}`)) &&
-          !mapaUnico.has(d.id)
-        ) {
           mapaUnico.set(d.id, normalizarNodoZona({ ...data, id: d.id }, d.id));
         }
       });
@@ -272,17 +246,11 @@ export const deleteZone = async (id) => {
 
   try {
     for (const idBorrar of listaIdsBorrar) {
-      await Promise.all([
-        deleteDoc(doc(db, 'zones', idBorrar)).catch(() => {}),
-        deleteDoc(doc(db, 'zonas', idBorrar)).catch(() => {})
-      ]);
+      await deleteDoc(doc(db, 'zones', idBorrar)).catch(() => {});
     }
 
     // Barrer Firebase por si algún documento tenía id interno vacío pero coincide con el código o parentId
-    const [snapZ, snapEsp] = await Promise.all([
-      getDocs(collection(db, 'zones')).catch(() => null),
-      getDocs(collection(db, 'zonas')).catch(() => null)
-    ]);
+    const snapZ = await getDocs(collection(db, 'zones')).catch(() => null);
     const promesas = [];
     if (snapZ) {
       snapZ.forEach((d) => {
@@ -299,73 +267,11 @@ export const deleteZone = async (id) => {
         }
       });
     }
-    if (snapEsp) {
-      snapEsp.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          idsAEliminar.has(d.id) ||
-          (data.id && idsAEliminar.has(data.id)) ||
-          (data.parentId && idsAEliminar.has(data.parentId)) ||
-          (data.codigo && codigosAEliminar.has(data.codigo))
-        ) {
-          guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'zonas', d.id)).catch(() => {}));
-        }
-      });
-    }
     await Promise.all(promesas);
   } catch {
     // Continuar
   }
 
-  return true;
-};
-
-// Vaciar todas las sedes y áreas a 0 absoluto barriendo toda la colección de Firebase
-export const clearAllZonesToZero = async () => {
-  const actuales = await getZones();
-  const todosLosIds = actuales.map((z) => z.id);
-  const todosLosCodigos = actuales
-    .map((z) => (z.codigo ? `CODE_${z.codigo}` : null))
-    .filter(Boolean);
-
-  guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [
-    ...todosLosIds,
-    ...todosLosCodigos,
-    ...KNOWN_SEED_ZONE_IDS,
-    'CODE_CMC',
-    'CODE_CMC-ED1',
-    'CODE_CMC-ED1-P2',
-    'CODE_CMC-QX-01',
-    'CODE_CMC-SM-PB',
-    'CODE_HCC'
-  ]);
-
-  localStorage.setItem(STORAGE_KEYS.ZONES, JSON.stringify([]));
-  localStorage.setItem('igc_sede_activa_id', 'TODAS');
-
-  try {
-    const [snapZ, snapEsp] = await Promise.all([
-      getDocs(collection(db, 'zones')).catch(() => null),
-      getDocs(collection(db, 'zonas')).catch(() => null)
-    ]);
-    const promesas = [];
-    if (snapZ) {
-      snapZ.forEach((d) => {
-        guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'zones', d.id)).catch(() => {}));
-      });
-    }
-    if (snapEsp) {
-      snapEsp.forEach((d) => {
-        guardarEnListaNegraIds(STORAGE_KEYS.DELETED_ZONES, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'zonas', d.id)).catch(() => {}));
-      });
-    }
-    await Promise.all(promesas);
-  } catch {
-    // Ignorar
-  }
   return true;
 };
 
@@ -453,10 +359,7 @@ export const getEquipment = async () => {
   const mapaEquipos = new Map();
 
   try {
-    const [snapEquipment, snapEquiposEsp] = await Promise.all([
-      getDocs(collection(db, 'equipment')).catch(() => null),
-      getDocs(collection(db, 'equipos')).catch(() => null)
-    ]);
+    const snapEquipment = await getDocs(collection(db, 'equipment')).catch(() => null);
 
     if (snapEquipment) {
       snapEquipment.forEach((d) => {
@@ -467,34 +370,8 @@ export const getEquipment = async () => {
         }
       });
     }
-
-    if (snapEquiposEsp) {
-      snapEquiposEsp.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          !idsEliminados.has(d.id) &&
-          !(data.id && idsEliminados.has(data.id)) &&
-          !mapaEquipos.has(d.id)
-        ) {
-          mapaEquipos.set(d.id, {
-            codigo: data.codigo || data.tag || d.id,
-            nombre: data.nombre || 'Equipo Clínico',
-            marca: data.marca || '',
-            modelo: data.modelo || '',
-            serie: data.serie || data.serial || '',
-            ubicacion: data.ubicacion || data.zonaNombre || '',
-            sedeId: data.sedeId || data.sedeRaizId || 'TODAS',
-            estado: data.estado || 'En Servicio',
-            criticidad: data.criticidad || data.prioridad || 'Crítico NFPA 99 Cat 1',
-            ...data,
-            id: d.id,
-            _firestoreId: d.id
-          });
-        }
-      });
-    }
   } catch (err) {
-    console.warn('Leyendo equipos desde almacenamiento local:', err);
+    console.warn('Leyendo activos desde almacenamiento local:', err);
   }
 
   try {
@@ -597,15 +474,9 @@ export const deleteEquipment = async (id) => {
   localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify(filtrados));
 
   try {
-    await Promise.all([
-      deleteDoc(doc(db, 'equipment', id)).catch(() => {}),
-      deleteDoc(doc(db, 'equipos', id)).catch(() => {})
-    ]);
+    await deleteDoc(doc(db, 'equipment', id)).catch(() => {});
 
-    const [snapEq, snapEsp] = await Promise.all([
-      getDocs(collection(db, 'equipment')).catch(() => null),
-      getDocs(collection(db, 'equipos')).catch(() => null)
-    ]);
+    const snapEq = await getDocs(collection(db, 'equipment')).catch(() => null);
     const promesas = [];
     if (snapEq) {
       snapEq.forEach((d) => {
@@ -620,62 +491,11 @@ export const deleteEquipment = async (id) => {
         }
       });
     }
-    if (snapEsp) {
-      snapEsp.forEach((d) => {
-        const data = d.data() || {};
-        if (
-          d.id === id ||
-          data.id === id ||
-          (objetivo?.codigo && data.codigo === objetivo.codigo)
-        ) {
-          guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [d.id]);
-          promesas.push(deleteDoc(doc(db, 'equipos', d.id)).catch(() => {}));
-        }
-      });
-    }
     await Promise.all(promesas);
   } catch (err) {
     console.warn('Eliminando equipo en caché local:', err);
   }
 
-  return true;
-};
-
-export const clearAllEquipmentToZero = async () => {
-  const actuales = await getEquipment();
-  const ids = actuales.map((e) => e.id);
-  guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [
-    ...ids,
-    'eq-cmc-001',
-    'eq-cmc-002',
-    'eq-cmc-003',
-    'eq-cmc-004'
-  ]);
-
-  localStorage.setItem(STORAGE_KEYS.EQUIPMENT, JSON.stringify([]));
-
-  try {
-    const [snapEq, snapEsp] = await Promise.all([
-      getDocs(collection(db, 'equipment')).catch(() => null),
-      getDocs(collection(db, 'equipos')).catch(() => null)
-    ]);
-    const promesas = [];
-    if (snapEq) {
-      snapEq.forEach((d) => {
-        guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'equipment', d.id)).catch(() => {}));
-      });
-    }
-    if (snapEsp) {
-      snapEsp.forEach((d) => {
-        guardarEnListaNegraIds(STORAGE_KEYS.DELETED_EQUIPMENT, [d.id]);
-        promesas.push(deleteDoc(doc(db, 'equipos', d.id)).catch(() => {}));
-      });
-    }
-    await Promise.all(promesas);
-  } catch {
-    // Ignorar
-  }
   return true;
 };
 
@@ -738,7 +558,6 @@ export default {
   actualizarZona,
   deleteZone,
   eliminarZona,
-  clearAllZonesToZero,
   buildZoneHierarchyTree,
   construirArbolZonas,
   getEquipment,
@@ -755,7 +574,6 @@ export default {
   actualizarEquipo,
   deleteEquipment,
   eliminarEquipo,
-  clearAllEquipmentToZero,
   addEquipmentReading,
   registrarLecturaEquipo
 };

@@ -74,6 +74,16 @@ const INITIAL_NEW_USER_FORM = {
   permisoFirma: false
 };
 
+const INITIAL_CONFIRM_MODAL = {
+  abierto: false,
+  titulo: '',
+  descripcion: '',
+  mensaje: '',
+  textoConfirmar: 'Confirmar',
+  varianteConfirmar: 'primary',
+  onConfirmar: null
+};
+
 export default function CeoControlModal({
   abierto,
   onCerrar,
@@ -101,8 +111,49 @@ export default function CeoControlModal({
     nuevaCedula: '',
     nuevoCargo: ''
   });
+  const [confirmacionAccion, setConfirmacionAccion] = useState(INITIAL_CONFIRM_MODAL);
+  const [ejecutandoConfirmacion, setEjecutandoConfirmacion] = useState(false);
 
   if (!esCEO) return null;
+
+  const solicitarConfirmacionCEO = ({
+    titulo,
+    descripcion = 'Confirmación de Seguridad Zero-Trust · Presidencia (CEO)',
+    mensaje,
+    textoConfirmar = 'Confirmar',
+    varianteConfirmar = 'primary',
+    onConfirmar
+  }) => {
+    setConfirmacionAccion({
+      abierto: true,
+      titulo,
+      descripcion,
+      mensaje,
+      textoConfirmar,
+      varianteConfirmar,
+      onConfirmar
+    });
+  };
+
+  const cerrarModalConfirmacionCEO = () => {
+    if (ejecutandoConfirmacion) return;
+    setConfirmacionAccion(INITIAL_CONFIRM_MODAL);
+  };
+
+  const ejecutarConfirmacionModalCEO = async () => {
+    const accion = confirmacionAccion.onConfirmar;
+    if (typeof accion !== 'function') {
+      setConfirmacionAccion(INITIAL_CONFIRM_MODAL);
+      return;
+    }
+    setEjecutandoConfirmacion(true);
+    try {
+      await accion();
+    } finally {
+      setEjecutandoConfirmacion(false);
+      setConfirmacionAccion(INITIAL_CONFIRM_MODAL);
+    }
+  };
 
   const miEmailActual = String(
     usuarioActivo?.emailCorporativo || usuarioActivo?.email || ''
@@ -206,22 +257,7 @@ export default function CeoControlModal({
     }
   };
 
-  const cambiarRolUsuarioDirectorio = async (usr, nuevoRol) => {
-    if (!esCEO || !usr?.id) return;
-    if (ceoMasterEmails.includes((usr.email || '').toLowerCase())) {
-      toast.error(
-        'Las cuentas maestras de Presidencia conservan permanentemente el rol CEO.'
-      );
-      return;
-    }
-
-    if (nuevoRol === 'CEO') {
-      const confirmarCEO = window.confirm(
-        `PRIVILEGIO MÁXIMO (CEO): ¿Confirmas otorgar autoridad total de Presidencia (rol CEO) a ${usr.nombre} (${usr.email})?`
-      );
-      if (!confirmarCEO) return;
-    }
-
+  const aplicarCambioRolUsuarioDirectorio = async (usr, nuevoRol) => {
     const rolAnterior = usr.rol || 'TECNICO_CAMPO';
     const ahoraISO = new Date().toISOString();
 
@@ -252,6 +288,29 @@ export default function CeoControlModal({
       console.error('Error cambiando rol:', err);
       toast.error('No fue posible actualizar el rol del usuario en Firestore.');
     }
+  };
+
+  const cambiarRolUsuarioDirectorio = async (usr, nuevoRol) => {
+    if (!esCEO || !usr?.id) return;
+    if (ceoMasterEmails.includes((usr.email || '').toLowerCase())) {
+      toast.error(
+        'Las cuentas maestras de Presidencia conservan permanentemente el rol CEO.'
+      );
+      return;
+    }
+
+    if (nuevoRol === 'CEO') {
+      solicitarConfirmacionCEO({
+        titulo: 'Otorgar privilegio máximo (CEO)',
+        mensaje: `¿Confirmas otorgar autoridad total de Presidencia (rol CEO) a ${usr.nombre} (${usr.email})?`,
+        textoConfirmar: 'Otorgar Rol CEO',
+        varianteConfirmar: 'primary',
+        onConfirmar: () => aplicarCambioRolUsuarioDirectorio(usr, nuevoRol)
+      });
+      return;
+    }
+
+    await aplicarCambioRolUsuarioDirectorio(usr, nuevoRol);
   };
 
   const alternarPermisoFirmaUsuario = async (usr) => {
@@ -420,26 +479,7 @@ export default function CeoControlModal({
     reader.readAsDataURL(file);
   };
 
-  const aprobarSolicitudUsuario = async (solicitud) => {
-    if (!esCEO) return;
-
-    if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
-      toast.error(
-        'Solicitud heredada sin UID de Firebase Authentication. Créala desde la pestaña "Crear Usuario Firebase Auth" para vincularla a un UID real.'
-      );
-      return;
-    }
-
-    const rolElegido =
-      rolesSeleccionadosAprobacion[solicitud.id] || solicitud.rol || 'TECNICO_CAMPO';
-
-    if (rolElegido === 'CEO') {
-      const confirmarCEO = window.confirm(
-        `PRIVILEGIO MÁXIMO (CEO): ¿Confirmas aprobar a ${solicitud.nombre} (${solicitud.email}) con rol CEO?`
-      );
-      if (!confirmarCEO) return;
-    }
-
+  const ejecutarAprobacionSolicitudUsuario = async (solicitud, rolElegido) => {
     try {
       const ahoraISO = new Date().toISOString();
 
@@ -478,22 +518,27 @@ export default function CeoControlModal({
     }
   };
 
-  const rechazarSolicitudUsuario = async (solicitud) => {
+  const aprobarSolicitudUsuario = async (solicitud) => {
     if (!esCEO) return;
 
-    if (solicitud.origenColeccion === 'igc_solicitudes_usuarios') {
-      toast.error('Solicitud heredada congelada en archivo histórico.');
+    const rolElegido =
+      rolesSeleccionadosAprobacion[solicitud.id] || solicitud.rol || 'TECNICO_CAMPO';
+
+    if (rolElegido === 'CEO') {
+      solicitarConfirmacionCEO({
+        titulo: 'Aprobar solicitud con rol CEO',
+        mensaje: `¿Confirmas aprobar a ${solicitud.nombre} (${solicitud.email}) con autoridad total de Presidencia (rol CEO)?`,
+        textoConfirmar: 'Aprobar como CEO',
+        varianteConfirmar: 'primary',
+        onConfirmar: () => ejecutarAprobacionSolicitudUsuario(solicitud, rolElegido)
+      });
       return;
     }
 
-    if (
-      !window.confirm(
-        `¿Confirmas rechazar la solicitud de acceso de ${solicitud.nombre} (${solicitud.email})?`
-      )
-    ) {
-      return;
-    }
+    await ejecutarAprobacionSolicitudUsuario(solicitud, rolElegido);
+  };
 
+  const ejecutarRechazoSolicitudUsuario = async (solicitud) => {
     try {
       const ahoraISO = new Date().toISOString();
       await updateDoc(doc(db, 'igc_usuarios', solicitud.id), {
@@ -527,16 +572,19 @@ export default function CeoControlModal({
     }
   };
 
-  const reactivarUsuarioDirectorio = async (usr) => {
-    if (!esCEO || !usr?.id) return;
-    if (
-      !window.confirm(
-        `¿Confirmas reactivar el acceso corporativo de ${usr.nombre} (${usr.email}) con rol ${usr.rol || 'TECNICO_CAMPO'}?`
-      )
-    ) {
-      return;
-    }
+  const rechazarSolicitudUsuario = (solicitud) => {
+    if (!esCEO) return;
 
+    solicitarConfirmacionCEO({
+      titulo: 'Rechazar solicitud de acceso',
+      mensaje: `¿Confirmas rechazar la solicitud de acceso de ${solicitud.nombre} (${solicitud.email})?`,
+      textoConfirmar: 'Rechazar Solicitud',
+      varianteConfirmar: 'danger',
+      onConfirmar: () => ejecutarRechazoSolicitudUsuario(solicitud)
+    });
+  };
+
+  const ejecutarReactivacionUsuarioDirectorio = async (usr) => {
     try {
       const ahoraISO = new Date().toISOString();
       const rolReactivado = usr.rol || 'TECNICO_CAMPO';
@@ -576,43 +624,19 @@ export default function CeoControlModal({
     }
   };
 
-  const crearUsuarioDirectoCEO = async (e) => {
-    e.preventDefault();
-    if (!esCEO) return;
+  const reactivarUsuarioDirectorio = (usr) => {
+    if (!esCEO || !usr?.id) return;
 
-    if (
-      !nuevoUsuarioCEO.nombre.trim() ||
-      !nuevoUsuarioCEO.cedula.trim() ||
-      !nuevoUsuarioCEO.fechaNacimiento ||
-      !nuevoUsuarioCEO.direccion.trim() ||
-      !nuevoUsuarioCEO.telefono.trim() ||
-      !nuevoUsuarioCEO.email.trim() ||
-      !nuevoUsuarioCEO.passwordTemporal ||
-      !nuevoUsuarioCEO.cargo.trim()
-    ) {
-      toast.error('Por favor completa todos los campos obligatorios.');
-      return;
-    }
+    solicitarConfirmacionCEO({
+      titulo: 'Reactivar acceso corporativo',
+      mensaje: `¿Confirmas reactivar el acceso corporativo de ${usr.nombre} (${usr.email}) con rol ${usr.rol || 'TECNICO_CAMPO'}?`,
+      textoConfirmar: 'Reactivar Acceso',
+      varianteConfirmar: 'primary',
+      onConfirmar: () => ejecutarReactivacionUsuarioDirectorio(usr)
+    });
+  };
 
-    if (nuevoUsuarioCEO.passwordTemporal.length < 6) {
-      toast.error(
-        'La contraseña inicial en Firebase Auth debe tener al menos 6 caracteres.'
-      );
-      return;
-    }
-
-    const emailLimpio = nuevoUsuarioCEO.email.trim().toLowerCase();
-    const rolFinal = ceoMasterEmails.includes(emailLimpio)
-      ? 'CEO'
-      : nuevoUsuarioCEO.rol;
-
-    if (rolFinal === 'CEO' && !ceoMasterEmails.includes(emailLimpio)) {
-      const confirmarCEO = window.confirm(
-        `PRIVILEGIO MÁXIMO (CEO): ¿Confirmas crear a ${nuevoUsuarioCEO.nombre.trim()} (${emailLimpio}) con rol CEO?`
-      );
-      if (!confirmarCEO) return;
-    }
-
+  const ejecutarCreacionUsuarioDirectoCEO = async (datosUsuario, emailLimpio, rolFinal) => {
     setCreandoUsuarioDirecto(true);
     let secondaryApp = null;
     let secondaryInicializadaAqui = false;
@@ -632,7 +656,7 @@ export default function CeoControlModal({
       const credNuevo = await createUserWithEmailAndPassword(
         secondaryAuth,
         emailLimpio,
-        nuevoUsuarioCEO.passwordTemporal
+        datosUsuario.passwordTemporal
       );
       uidCreadoEnAuth = credNuevo.user.uid;
       await signOut(secondaryAuth);
@@ -640,21 +664,21 @@ export default function CeoControlModal({
       const ahoraISO = new Date().toISOString();
       const fichaFirestore = {
         uid: uidCreadoEnAuth,
-        nombre: nuevoUsuarioCEO.nombre.trim(),
-        cedula: nuevoUsuarioCEO.cedula.trim().toUpperCase(),
-        fechaNacimiento: nuevoUsuarioCEO.fechaNacimiento,
-        sexo: nuevoUsuarioCEO.sexo,
-        direccion: nuevoUsuarioCEO.direccion.trim(),
-        telefono: nuevoUsuarioCEO.telefono.trim(),
+        nombre: datosUsuario.nombre.trim(),
+        cedula: datosUsuario.cedula.trim().toUpperCase(),
+        fechaNacimiento: datosUsuario.fechaNacimiento,
+        sexo: datosUsuario.sexo,
+        direccion: datosUsuario.direccion.trim(),
+        telefono: datosUsuario.telefono.trim(),
         email: emailLimpio,
         emailCorporativo: emailLimpio,
-        cargo: nuevoUsuarioCEO.cargo.trim(),
-        especialidad: nuevoUsuarioCEO.especialidad,
+        cargo: datosUsuario.cargo.trim(),
+        especialidad: datosUsuario.especialidad,
         rol: rolFinal,
         aprobado: true,
         estado: 'ACTIVO',
-        sedeAsignada: nuevoUsuarioCEO.sedeAsignada || 'TODAS',
-        permisoFirma: Boolean(nuevoUsuarioCEO.permisoFirma),
+        sedeAsignada: datosUsuario.sedeAsignada || 'TODAS',
+        permisoFirma: Boolean(datosUsuario.permisoFirma),
         creadoPor: miEmailActual,
         createdAt: ahoraISO,
         updatedAt: ahoraISO
@@ -703,24 +727,53 @@ export default function CeoControlModal({
     }
   };
 
-  const eliminarUsuarioDirectorio = async (usr) => {
+  const crearUsuarioDirectoCEO = async (e) => {
+    e.preventDefault();
     if (!esCEO) return;
 
-    if (ceoMasterEmails.includes((usr.email || '').toLowerCase())) {
+    if (
+      !nuevoUsuarioCEO.nombre.trim() ||
+      !nuevoUsuarioCEO.cedula.trim() ||
+      !nuevoUsuarioCEO.fechaNacimiento ||
+      !nuevoUsuarioCEO.direccion.trim() ||
+      !nuevoUsuarioCEO.telefono.trim() ||
+      !nuevoUsuarioCEO.email.trim() ||
+      !nuevoUsuarioCEO.passwordTemporal ||
+      !nuevoUsuarioCEO.cargo.trim()
+    ) {
+      toast.error('Por favor completa todos los campos obligatorios.');
+      return;
+    }
+
+    if (nuevoUsuarioCEO.passwordTemporal.length < 6) {
       toast.error(
-        'Las cuentas maestras de Presidencia (CEO) están protegidas contra revocación.'
+        'La contraseña inicial en Firebase Auth debe tener al menos 6 caracteres.'
       );
       return;
     }
 
-    if (
-      !window.confirm(
-        `¿Seguro que deseas revocar inmediatamente el acceso de ${usr.nombre} (${usr.email})?`
-      )
-    ) {
+    const emailLimpio = nuevoUsuarioCEO.email.trim().toLowerCase();
+    const rolFinal = ceoMasterEmails.includes(emailLimpio)
+      ? 'CEO'
+      : nuevoUsuarioCEO.rol;
+    const snapshotFormulario = { ...nuevoUsuarioCEO };
+
+    if (rolFinal === 'CEO' && !ceoMasterEmails.includes(emailLimpio)) {
+      solicitarConfirmacionCEO({
+        titulo: 'Crear usuario con rol CEO',
+        mensaje: `¿Confirmas crear a ${snapshotFormulario.nombre.trim()} (${emailLimpio}) con autoridad total de Presidencia (rol CEO)?`,
+        textoConfirmar: 'Crear Usuario CEO',
+        varianteConfirmar: 'primary',
+        onConfirmar: () =>
+          ejecutarCreacionUsuarioDirectoCEO(snapshotFormulario, emailLimpio, rolFinal)
+      });
       return;
     }
 
+    await ejecutarCreacionUsuarioDirectoCEO(snapshotFormulario, emailLimpio, rolFinal);
+  };
+
+  const ejecutarRevocacionUsuarioDirectorio = async (usr) => {
     try {
       const ahoraISO = new Date().toISOString();
       await updateDoc(doc(db, 'igc_usuarios', usr.id), {
@@ -754,6 +807,25 @@ export default function CeoControlModal({
       console.error('Error revocando usuario:', error);
       toast.error('No fue posible revocar el acceso del usuario en Firestore.');
     }
+  };
+
+  const eliminarUsuarioDirectorio = (usr) => {
+    if (!esCEO) return;
+
+    if (ceoMasterEmails.includes((usr.email || '').toLowerCase())) {
+      toast.error(
+        'Las cuentas maestras de Presidencia (CEO) están protegidas contra revocación.'
+      );
+      return;
+    }
+
+    solicitarConfirmacionCEO({
+      titulo: 'Revocar acceso corporativo',
+      mensaje: `¿Seguro que deseas revocar inmediatamente el acceso de ${usr.nombre} (${usr.email})?`,
+      textoConfirmar: 'Revocar Acceso',
+      varianteConfirmar: 'danger',
+      onConfirmar: () => ejecutarRevocacionUsuarioDirectorio(usr)
+    });
   };
 
   const exportarBackupJSON = () => {
@@ -1603,6 +1675,56 @@ export default function CeoControlModal({
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* MODAL DE CONFIRMACIÓN CONTROLADO ZERO-TRUST */}
+      <Modal
+        open={Boolean(confirmacionAccion.abierto)}
+        onOpenChange={(next) => {
+          if (!next) cerrarModalConfirmacionCEO();
+        }}
+        size="sm"
+        title={
+          <span className="inline-flex items-center gap-2">
+            <ShieldAlert
+              className={`h-4 w-4 shrink-0 ${
+                confirmacionAccion.varianteConfirmar === 'danger'
+                  ? 'text-red-600'
+                  : 'text-indigo-600'
+              }`}
+            />
+            <span>{confirmacionAccion.titulo || 'Confirmar operación'}</span>
+          </span>
+        }
+        description={confirmacionAccion.descripcion}
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={ejecutandoConfirmacion}
+              onClick={cerrarModalConfirmacionCEO}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              variant={
+                confirmacionAccion.varianteConfirmar === 'danger' ? 'danger' : 'primary'
+              }
+              size="sm"
+              loading={ejecutandoConfirmacion}
+              onClick={ejecutarConfirmacionModalCEO}
+            >
+              {confirmacionAccion.textoConfirmar || 'Confirmar'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-slate-700">
+          {confirmacionAccion.mensaje}
+        </p>
       </Modal>
     </>
   );

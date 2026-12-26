@@ -328,7 +328,7 @@ describe('treasuryV3Service — Motor contable bimonetario y fiscal SENIAT', () 
       expect(snap.liquidezTotalUsd).toBe(1000);
     });
 
-    it('soporta tasaBcvActual = null sin inventar 45.5', async () => {
+    it('soporta tasaBcvActual = null sin inventar tasa fija por defecto', async () => {
       const tasaDb = await getTasaBcvActual();
       expect(tasaDb).toBeNull();
 
@@ -354,7 +354,7 @@ describe('treasuryV3Service — Motor contable bimonetario y fiscal SENIAT', () 
       expect(snap.tasaBcvActual).toBeNull();
       expect(snap.variacionCambiariaNoRealizadaUsd).toBeNull();
       expect(snap.totalesGrupo.bancosBs).toBe(4550);
-      expect(snap.totalesGrupo.bancosBsUsd).toBe(0); // Nunca 4550 / 45.5 = 100
+      expect(snap.totalesGrupo.bancosBsUsd).toBe(0); // Nunca convierte usando una tasa fija quemada
       expect(snap.alertasIntegridad).toContain('TASA_BCV_NO_CONFIGURADA');
     });
 

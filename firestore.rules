@@ -44,11 +44,17 @@ rules_version = '2';
 //
 // 3. Colecciones Financieras, Tributarias SENIAT y Comerciales Internas
 //    (Segregación de Funciones + Prohibición de Borrado Físico Contable):
-//    - Tesorería: tesoreria_cuentas/{docId}, tesoreria_movimientos/{docId},
-//      igc_config/tesoreria_general -> Lectura: isFinanceReadRole();
-//      Creación/Actualización: isTreasuryRole(); Borrado: DENEGADO (if false).
+//    - Tesorería: tesoreria_cuentas/{docId}, igc_config/tesoreria_general ->
+//      Lectura: isFinanceReadRole(); Creación/Actualización: isTreasuryRole();
+//      Borrado: DENEGADO (if false).
+//    - Libro Mayor de Movimientos: tesoreria_movimientos/{docId} ->
+//      Lectura: isFinanceReadRole(); Creación: isTreasuryRole(); Actualización:
+//      isTreasuryRole() exclusiva para anulación controlada con inmutabilidad
+//      estricta de campos contables e históricos; Borrado: DENEGADO (if false).
 //    - Fiscal SENIAT: facturas_seniat/{docId} -> Lectura: isFinanceReadRole();
-//      Creación/Actualización: isFiscalRole(); Borrado: DENEGADO (if false).
+//      Creación: isFiscalRole(); Actualización: isFiscalRole() con inmutabilidad
+//      estricta de campos fiscales emitidos (solo anulación irreversible,
+//      comprobantes de retención, observaciones y auditoría); Borrado: DENEGADO (if false).
 //    - Presupuestos y Cotizaciones: presupuestos_maestro/{docId},
 //      corporateDocuments/{docId}, budgets/{docId}, salesQuotes/{docId} ->
 //      Lectura: isFinanceReadRole(); Creación/Actualización:
@@ -99,8 +105,7 @@ rules_version = '2';
 // 8. Colecciones Duplicadas / Legacy Congeladas:
 //    - Cerradas totalmente (read: false, write: false): zonas, equipos,
 //      ordenes_trabajo, repuestos, personal, presupuestos, gastos,
-//      igc_solicitudes_usuarios, igc_chat_mensajes.
-//    - Lectura temporal financiera sin escritura: transactions.
+//      igc_solicitudes_usuarios, igc_chat_mensajes, transactions.
 //
 // ============================================================================
 
@@ -821,7 +826,59 @@ service cloud.firestore {
 
     match /tesoreria_movimientos/{docId} {
       allow read: if isFinanceReadRole();
-      allow create, update: if isTreasuryRole() && isValidBoundedPayload(150);
+      allow create: if isTreasuryRole() && isValidBoundedPayload(150);
+      allow update: if isTreasuryRole() &&
+        isValidBoundedPayload(150) &&
+        (!('anulado' in resource.data) || resource.data.anulado != true) &&
+        ('anulado' in request.resource.data) &&
+        request.resource.data.anulado == true &&
+        ('motivoAnulacion' in request.resource.data) &&
+        request.resource.data.motivoAnulacion is string &&
+        request.resource.data.motivoAnulacion.size() >= 10 &&
+        request.resource.data.motivoAnulacion.size() <= 1000 &&
+        isValidOptionalString('anuladoPorUid', 0, 128) &&
+        isValidOptionalString('anuladoPor', 0, 200) &&
+        isValidOptionalDateOrString('anuladoAt', 60) &&
+        (!('anuladoAtServer' in request.resource.data) || request.resource.data.anuladoAtServer is timestamp) &&
+        areImmutableFieldsUnchanged([
+          'id',
+          'tipo',
+          'fecha',
+          'cuentaId',
+          'cuentaDestinoId',
+          'moneda',
+          'monedaDestino',
+          'montoOriginal',
+          'montoDestino',
+          'tasaBcvAplicada',
+          'equivalenteUsd',
+          'equivalenteUsdDestino',
+          'diferencialCambiarioRealizadoUsd',
+          'montoOriginalCentavos',
+          'equivalenteUsdCentavos',
+          'categoria',
+          'concepto',
+          'referencia',
+          'vinculadoPresupuesto',
+          'presupuestoId',
+          'presupuestoCodigo',
+          'clienteNombre',
+          'tipoPago',
+          'idempotencyKey',
+          'createdAt',
+          'createdAtServer',
+          'usuarioUid',
+          'usuarioNombre',
+          'usuarioEmail'
+        ]) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'anulado',
+          'motivoAnulacion',
+          'anuladoPorUid',
+          'anuladoPor',
+          'anuladoAt',
+          'anuladoAtServer'
+        ]);
       allow delete: if false;
     }
 
@@ -834,7 +891,76 @@ service cloud.firestore {
     // --- Facturación Fiscal SENIAT ---
     match /facturas_seniat/{docId} {
       allow read: if isFinanceReadRole();
-      allow create, update: if isFiscalRole() && isValidBoundedPayload(200);
+      allow create: if isFiscalRole() && isValidBoundedPayload(200);
+      allow update: if isFiscalRole() &&
+        isValidBoundedPayload(200) &&
+        areImmutableFieldsUnchanged([
+          'id',
+          'tipoDocumento',
+          'presupuestoId',
+          'presupuestoCodigo',
+          'numeroFactura',
+          'numeroControl',
+          'facturaAfectada',
+          'fechaEmision',
+          'clienteNombre',
+          'clienteRif',
+          'tasaBcv',
+          'montoExentoUsd',
+          'baseImponibleUsd',
+          'ivaUsd',
+          'retencionIvaPct',
+          'retencionIvaUsd',
+          'retencionIslrPct',
+          'sustraendoIslrUsd',
+          'retencionIslrUsd',
+          'baseIgtfUsd',
+          'igtfUsd',
+          'totalFacturadoUsd',
+          'netoACobrarUsd',
+          'totalFacturadoBs',
+          'createdAt',
+          'createdAtServer',
+          'registradoPor',
+          'registradoPorUid'
+        ]) &&
+        (
+          !('anulada' in resource.data) ||
+          resource.data.anulada != true ||
+          (('anulada' in request.resource.data) && request.resource.data.anulada == true)
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'anulada',
+          'motivoAnulacion',
+          'anuladaPor',
+          'anuladaPorUid',
+          'anuladaAt',
+          'anuladaAtServer',
+          'comprobanteRetIva',
+          'fechaRetIva',
+          'comprobanteRetIslr',
+          'fechaRetIslr',
+          'observaciones',
+          'updatedAt',
+          'updatedAtServer',
+          'actualizadoPor',
+          'actualizadoPorUid'
+        ]) &&
+        (!('anulada' in request.resource.data) || request.resource.data.anulada is bool) &&
+        isValidOptionalString('motivoAnulacion', 0, 1000) &&
+        isValidOptionalString('observaciones', 0, 2000) &&
+        isValidOptionalString('comprobanteRetIva', 0, 120) &&
+        isValidOptionalString('fechaRetIva', 0, 40) &&
+        isValidOptionalString('comprobanteRetIslr', 0, 120) &&
+        isValidOptionalString('fechaRetIslr', 0, 40) &&
+        isValidOptionalString('anuladaPor', 0, 200) &&
+        isValidOptionalString('anuladaPorUid', 0, 128) &&
+        isValidOptionalDateOrString('anuladaAt', 60) &&
+        (!('anuladaAtServer' in request.resource.data) || request.resource.data.anuladaAtServer is timestamp) &&
+        isValidOptionalDateOrString('updatedAt', 60) &&
+        (!('updatedAtServer' in request.resource.data) || request.resource.data.updatedAtServer is timestamp) &&
+        isValidOptionalString('actualizadoPor', 0, 200) &&
+        isValidOptionalString('actualizadoPorUid', 0, 128);
       allow delete: if false;
     }
 
@@ -1096,8 +1222,7 @@ service cloud.firestore {
     }
 
     match /transactions/{docId} {
-      // TODO: cerrar lectura al limpiar referencia legacy sin .catch() en financeService.js:1060
-      allow read: if isFinanceReadRole();
+      allow read: if false;
       allow write: if false;
     }
 

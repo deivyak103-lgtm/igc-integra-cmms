@@ -44,6 +44,7 @@ import { readUrlParam, writeUrlParam } from './shared/hooks/useUrlState';
 import {
   Badge,
   Button,
+  EmptyState,
   ModuleErrorBoundary,
   Tooltip,
   TooltipProvider
@@ -453,16 +454,26 @@ export default function App() {
 
   const seleccionarModulo = useCallback(
     (candidateModuleId) => {
+      if (modulosPermitidos.length === 0) {
+        setDrawerLateralMovilAbierto(false);
+        if (enEscritorioActivo) {
+          writeUrlParam('module', null);
+        }
+        return;
+      }
+      const defaultMod = getDefaultModuleForRole(permissions);
       const target = canAccessModule(candidateModuleId, permissions)
         ? candidateModuleId
-        : getDefaultModuleForRole(permissions);
+        : canAccessModule(defaultMod, permissions)
+        ? defaultMod
+        : modulosPermitidos[0].id;
       setModuloActivoState(target);
       setDrawerLateralMovilAbierto(false);
       if (enEscritorioActivo) {
         writeUrlParam('module', target);
       }
     },
-    [enEscritorioActivo, permissions]
+    [enEscritorioActivo, modulosPermitidos, permissions]
   );
 
   // Inicialización por UID respetando ?module= válido en URL o módulo por defecto del rol
@@ -471,11 +482,21 @@ export default function App() {
     if (moduloInicializadoUidRef.current === usuarioActivo.uid) return;
 
     moduloInicializadoUidRef.current = usuarioActivo.uid;
+    if (modulosPermitidos.length === 0) {
+      if (!modoCatalogoPublicoExterno && !(vistaMovilPantallaCompleta && !esAuditorCliente)) {
+        writeUrlParam('module', null);
+      }
+      return;
+    }
+
     const fromUrl = readUrlParam('module');
+    const defaultMod = getDefaultModuleForRole(permissions);
     const inicial =
       fromUrl && canAccessModule(fromUrl, permissions)
         ? fromUrl
-        : getDefaultModuleForRole(permissions);
+        : canAccessModule(defaultMod, permissions)
+        ? defaultMod
+        : modulosPermitidos[0].id;
 
     setModuloActivoState(inicial);
     if (!modoCatalogoPublicoExterno && !(vistaMovilPantallaCompleta && !esAuditorCliente)) {
@@ -484,6 +505,7 @@ export default function App() {
   }, [
     esAuditorCliente,
     modoCatalogoPublicoExterno,
+    modulosPermitidos,
     permissions,
     usuarioActivo?.uid,
     usuarioEstaAprobado,
@@ -492,7 +514,13 @@ export default function App() {
 
   // Guarda continua de autorización sobre moduloActivo + sincronización con URL y botón Atrás
   useEffect(() => {
-    if (!usuarioEstaAprobado || modulosPermitidos.length === 0) return;
+    if (!usuarioEstaAprobado) return;
+    if (modulosPermitidos.length === 0) {
+      if (enEscritorioActivo) {
+        writeUrlParam('module', null);
+      }
+      return;
+    }
 
     if (!canAccessModule(moduloActivo, permissions)) {
       const fallback = getDefaultModuleForRole(permissions);
@@ -520,17 +548,24 @@ export default function App() {
   useEffect(() => {
     if (!enEscritorioActivo) return undefined;
     const onPopState = () => {
+      if (modulosPermitidos.length === 0) {
+        writeUrlParam('module', null);
+        return;
+      }
       const raw = readUrlParam('module');
+      const defaultMod = getDefaultModuleForRole(permissions);
       const valid =
         raw && canAccessModule(raw, permissions)
           ? raw
-          : getDefaultModuleForRole(permissions);
+          : canAccessModule(defaultMod, permissions)
+          ? defaultMod
+          : modulosPermitidos[0].id;
       setModuloActivoState(valid);
       writeUrlParam('module', valid);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [enEscritorioActivo, permissions]);
+  }, [enEscritorioActivo, modulosPermitidos, permissions]);
 
   // ============================================================================
   // CIERRE AUTOMÁTICO POR INACTIVIDAD (30 MIN) CON THROTTLE 1s Y SYNC MULTIPESTAÑA
@@ -678,7 +713,10 @@ export default function App() {
   }, [esCEO]);
 
   const cargarSedesGlobales = useCallback(async () => {
-    if (!usuarioEstaAprobado) return;
+    if (!usuarioEstaAprobado || esAuditorCliente) {
+      setSedesDisponibles([]);
+      return;
+    }
     try {
       let idsEliminados = new Set();
       try {
@@ -757,7 +795,7 @@ export default function App() {
       console.error('Error cargando sedes:', error);
       setSedesDisponibles([]);
     }
-  }, [usuarioEstaAprobado]);
+  }, [esAuditorCliente, usuarioEstaAprobado]);
 
   const cargarUsuariosYSolicitudes = useCallback(async () => {
     if (!usuarioEstaAprobado || esAuditorCliente) return;
@@ -1146,66 +1184,74 @@ export default function App() {
 
       {/* NAVEGACIÓN AGRUPADA EN 4 DOMINIOS · 11 MÓDULOS */}
       <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
-        {DESKTOP_DOMAINS.map((domain) => {
-          const domainModules = modulosPermitidos.filter(
-            (m) => m.domainId === domain.id
-          );
-          if (domainModules.length === 0) return null;
-
-          return (
-            <div key={domain.id}>
-              {expandido ? (
-                <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  {domain.label}
-                </div>
-              ) : (
-                <div className="mx-2 my-1.5 border-t border-slate-800" />
-              )}
-
-              <div className="space-y-0.5">
-                {domainModules.map((mod) => {
-                  const Icono = MODULE_ICON_MAP[mod.id];
-                  const activo = moduloActivo === mod.id;
-
-                  const navBtn = (
-                    <button
-                      key={mod.id}
-                      type="button"
-                      onClick={() => seleccionarModulo(mod.id)}
-                      aria-current={activo ? 'page' : undefined}
-                      className={`group flex w-full items-center rounded-lg text-xs transition-colors ${
-                        expandido
-                          ? 'gap-2.5 px-2.5 py-2 text-left'
-                          : 'justify-center p-2.5'
-                      } ${
-                        activo
-                          ? 'bg-indigo-600 font-semibold text-white shadow-xs'
-                          : 'font-medium text-slate-300 hover:bg-white/8 hover:text-white'
-                      }`}
-                    >
-                      <Icono
-                        className={`h-4 w-4 shrink-0 ${
-                          activo
-                            ? 'text-white'
-                            : 'text-slate-400 group-hover:text-slate-200'
-                        }`}
-                      />
-                      {expandido && <span className="truncate">{mod.label}</span>}
-                    </button>
-                  );
-
-                  if (expandido) return navBtn;
-
-                  return (
-                    <Tooltip key={mod.id} content={mod.label} side="right">
-                      {navBtn}
-                    </Tooltip>
-                  );
-                })}
-              </div>
+        {modulosPermitidos.length === 0 ? (
+          expandido ? (
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2.5 text-[11px] leading-relaxed text-slate-400">
+              Sin módulos de escritorio habilitados para este perfil.
             </div>
-          );
-        })}
+          ) : null
+        ) : (
+          DESKTOP_DOMAINS.map((domain) => {
+            const domainModules = modulosPermitidos.filter(
+              (m) => m.domainId === domain.id
+            );
+            if (domainModules.length === 0) return null;
+
+            return (
+              <div key={domain.id}>
+                {expandido ? (
+                  <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    {domain.label}
+                  </div>
+                ) : (
+                  <div className="mx-2 my-1.5 border-t border-slate-800" />
+                )}
+
+                <div className="space-y-0.5">
+                  {domainModules.map((mod) => {
+                    const Icono = MODULE_ICON_MAP[mod.id];
+                    const activo = moduloActivo === mod.id;
+
+                    const navBtn = (
+                      <button
+                        key={mod.id}
+                        type="button"
+                        onClick={() => seleccionarModulo(mod.id)}
+                        aria-current={activo ? 'page' : undefined}
+                        className={`group flex w-full items-center rounded-lg text-xs transition-colors ${
+                          expandido
+                            ? 'gap-2.5 px-2.5 py-2 text-left'
+                            : 'justify-center p-2.5'
+                        } ${
+                          activo
+                            ? 'bg-indigo-600 font-semibold text-white shadow-xs'
+                            : 'font-medium text-slate-300 hover:bg-white/8 hover:text-white'
+                        }`}
+                      >
+                        <Icono
+                          className={`h-4 w-4 shrink-0 ${
+                            activo
+                              ? 'text-white'
+                              : 'text-slate-400 group-hover:text-slate-200'
+                          }`}
+                        />
+                        {expandido && <span className="truncate">{mod.label}</span>}
+                      </button>
+                    );
+
+                    if (expandido) return navBtn;
+
+                    return (
+                      <Tooltip key={mod.id} content={mod.label} side="right">
+                        {navBtn}
+                      </Tooltip>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })
+        )}
       </nav>
 
       {/* PIE DEL SIDEBAR: PERFIL Y CIERRE DE SESIÓN */}
@@ -1450,60 +1496,98 @@ export default function App() {
 
           {/* ÁREA DE TRABAJO PRINCIPAL */}
           <main className="app-shell-main flex-1 overflow-y-auto p-4 lg:p-5">
-            <ModuleErrorBoundary key={moduloActivo}>
-              <Suspense
-                fallback={
-                  <div className="flex items-center justify-center gap-2 py-16 text-xs font-medium text-slate-500">
-                    <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
-                    <span>Cargando módulo corporativo IGC INTEGRA...</span>
+            {modulosPermitidos.length === 0 ? (
+              <div className="mx-auto max-w-xl py-12">
+                <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs">
+                  <EmptyState
+                    icon={<Lock className="h-5 w-5" />}
+                    title="Portal restringido por aislamiento Zero-Trust"
+                    description={`Tu sesión (${usuarioActivo.email} · Rol: ${usuarioActivo.rol}) está activa, pero este perfil no tiene módulos internos habilitados hasta completar la segregación por sede asignada.`}
+                  />
+                  <div className="mt-4 flex justify-center">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      leftIcon={<LogOut className="h-3.5 w-3.5" />}
+                      onClick={cerrarSesion}
+                    >
+                      Cerrar Sesión
+                    </Button>
                   </div>
-                }
-              >
-                {moduloActivo === 'MOD_1_BI' && esRolFinanciero && (
-                  <DashboardV3Container {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_2_ZONAS' && (
-                  <ZoneBuilder {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_3_EQUIPOS' && (
-                  <EquipmentCatalog {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_4_OTS' && (
-                  <WorkOrders {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_5_PREVENTIVOS' && (
-                  <PreventiveAlerts {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_6_COMERCIAL' && esRolFinanciero && (
-                  <BudgetsPortal
-                    key="MOD_6_COMERCIAL"
-                    {...propsUniversalesModulo}
-                    modoModulo="COMERCIAL"
-                    initialTab="comercial"
-                  />
-                )}
-                {moduloActivo === 'MOD_7_SENIAT' && esRolFinanciero && (
-                  <BudgetsPortal
-                    key="MOD_7_SENIAT"
-                    {...propsUniversalesModulo}
-                    modoModulo="FISCAL"
-                    initialTab="fiscal"
-                  />
-                )}
-                {moduloActivo === 'MOD_8_RECURSOS' && !esAuditorCliente && (
-                  <ResourcesPortal {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_10_HELPDESK' && (
-                  <HelpdeskPortal {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_11_INGENIERIA' && (
-                  <EngineeringCalculators {...propsUniversalesModulo} />
-                )}
-                {moduloActivo === 'MOD_12_VENTAS' && esRolFinanciero && (
-                  <SalesCatalogPortal {...propsUniversalesModulo} />
-                )}
-              </Suspense>
-            </ModuleErrorBoundary>
+                </div>
+              </div>
+            ) : (
+              <ModuleErrorBoundary key={moduloActivo}>
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center gap-2 py-16 text-xs font-medium text-slate-500">
+                      <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                      <span>Cargando módulo corporativo IGC INTEGRA...</span>
+                    </div>
+                  }
+                >
+                  {moduloActivo === 'MOD_1_BI' &&
+                    esRolFinanciero &&
+                    canAccessModule('MOD_1_BI', permissions) && (
+                      <DashboardV3Container {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_2_ZONAS' &&
+                    canAccessModule('MOD_2_ZONAS', permissions) && (
+                      <ZoneBuilder {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_3_EQUIPOS' &&
+                    canAccessModule('MOD_3_EQUIPOS', permissions) && (
+                      <EquipmentCatalog {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_4_OTS' &&
+                    canAccessModule('MOD_4_OTS', permissions) && (
+                      <WorkOrders {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_5_PREVENTIVOS' &&
+                    canAccessModule('MOD_5_PREVENTIVOS', permissions) && (
+                      <PreventiveAlerts {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_6_COMERCIAL' &&
+                    esRolFinanciero &&
+                    canAccessModule('MOD_6_COMERCIAL', permissions) && (
+                      <BudgetsPortal
+                        key="MOD_6_COMERCIAL"
+                        {...propsUniversalesModulo}
+                        modoModulo="COMERCIAL"
+                        initialTab="comercial"
+                      />
+                    )}
+                  {moduloActivo === 'MOD_7_SENIAT' &&
+                    esRolFinanciero &&
+                    canAccessModule('MOD_7_SENIAT', permissions) && (
+                      <BudgetsPortal
+                        key="MOD_7_SENIAT"
+                        {...propsUniversalesModulo}
+                        modoModulo="FISCAL"
+                        initialTab="fiscal"
+                      />
+                    )}
+                  {moduloActivo === 'MOD_8_RECURSOS' &&
+                    !esAuditorCliente &&
+                    canAccessModule('MOD_8_RECURSOS', permissions) && (
+                      <ResourcesPortal {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_10_HELPDESK' &&
+                    canAccessModule('MOD_10_HELPDESK', permissions) && (
+                      <HelpdeskPortal {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_11_INGENIERIA' &&
+                    canAccessModule('MOD_11_INGENIERIA', permissions) && (
+                      <EngineeringCalculators {...propsUniversalesModulo} />
+                    )}
+                  {moduloActivo === 'MOD_12_VENTAS' &&
+                    esRolFinanciero &&
+                    canAccessModule('MOD_12_VENTAS', permissions) && (
+                      <SalesCatalogPortal {...propsUniversalesModulo} />
+                    )}
+                </Suspense>
+              </ModuleErrorBoundary>
+            )}
           </main>
         </div>
 

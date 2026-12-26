@@ -1,5 +1,5 @@
-﻿import { db } from '../config/firebase';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { db } from '../config/firebase';
+import { doc, getDoc, runTransaction, setDoc } from 'firebase/firestore';
 
 const DOC_REF = () => doc(db, 'igc_catalogos', 'maestro_igc');
 
@@ -165,9 +165,10 @@ const normalizarEstructura = (raw = {}) => {
   const srcArch = raw.archivados || {};
 
   for (const key of Object.keys(DEFAULT_CATALOGS)) {
-    const arr = Array.isArray(srcListas[key]) && srcListas[key].length > 0
-      ? srcListas[key]
-      : [...DEFAULT_CATALOGS[key]];
+    const arr =
+      Array.isArray(srcListas[key]) && srcListas[key].length > 0
+        ? srcListas[key]
+        : [...DEFAULT_CATALOGS[key]];
     listas[key] = Array.from(new Set(arr.map((x) => String(x || '').trim()).filter(Boolean)));
     archivados[key] = Array.isArray(srcArch[key])
       ? Array.from(new Set(srcArch[key].map((x) => String(x || '').trim()).filter(Boolean)))
@@ -198,7 +199,6 @@ export const getMasterCatalogs = async (forceRefresh = false) => {
       return normalizado;
     }
     const inicial = normalizarEstructura({});
-    await setDoc(DOC_REF(), inicial, { merge: true }).catch(() => {});
     notificarCambio(inicial);
     return inicial;
   } catch (err) {
@@ -224,59 +224,94 @@ export const addCatalogItem = async (catalogKey, rawValue) => {
   if (!valor) throw new Error('El nombre de la nueva opción no puede estar vacío.');
   if (!DEFAULT_CATALOGS[catalogKey]) throw new Error(`Catálogo desconocido: ${catalogKey}`);
 
-  const actual = await getMasterCatalogs();
-  const activos = actual.listas[catalogKey] || [];
-  const ocultos = actual.archivados[catalogKey] || [];
+  const docRef = DOC_REF();
+  const resultado = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    const actual = normalizarEstructura(snap.exists() ? snap.data() : {});
+    const activos = actual.listas[catalogKey] || [];
+    const ocultos = actual.archivados[catalogKey] || [];
 
-  const existeActivo = activos.find((x) => x.toLowerCase() === valor.toLowerCase());
-  if (existeActivo) {
-    return { valor: existeActivo, catalogs: actual };
-  }
+    const existeActivo = activos.find((x) => x.toLowerCase() === valor.toLowerCase());
+    if (existeActivo) {
+      return { valor: existeActivo, catalogs: actual };
+    }
 
-  const nuevosActivos = [...activos, valor];
-  const nuevosOcultos = ocultos.filter((x) => x.toLowerCase() !== valor.toLowerCase());
+    const nuevosActivos = [...activos, valor];
+    const nuevosOcultos = ocultos.filter((x) => x.toLowerCase() !== valor.toLowerCase());
+    const limpio = normalizarEstructura({
+      listas: { ...actual.listas, [catalogKey]: nuevosActivos },
+      archivados: { ...actual.archivados, [catalogKey]: nuevosOcultos },
+      updatedAt: new Date().toISOString()
+    });
 
-  const actualizado = await saveMasterCatalogs({
-    listas: { ...actual.listas, [catalogKey]: nuevosActivos },
-    archivados: { ...actual.archivados, [catalogKey]: nuevosOcultos }
+    tx.set(docRef, limpio, { merge: true });
+    return { valor, catalogs: limpio };
   });
 
-  return { valor, catalogs: actualizado };
+  notificarCambio(resultado.catalogs);
+  return resultado;
 };
 
 export const renameCatalogItem = async (catalogKey, oldValue, newValue) => {
   const nuevo = String(newValue || '').trim();
   if (!nuevo) throw new Error('El nuevo nombre no puede estar vacío.');
-  const actual = await getMasterCatalogs();
-  const activos = (actual.listas[catalogKey] || []).map((x) => (x === oldValue ? nuevo : x));
-  const ocultos = (actual.archivados[catalogKey] || []).map((x) => (x === oldValue ? nuevo : x));
-  return saveMasterCatalogs({
-    listas: { ...actual.listas, [catalogKey]: activos },
-    archivados: { ...actual.archivados, [catalogKey]: ocultos }
+  if (!DEFAULT_CATALOGS[catalogKey]) throw new Error(`Catálogo desconocido: ${catalogKey}`);
+
+  const docRef = DOC_REF();
+  const actualizado = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    const actual = normalizarEstructura(snap.exists() ? snap.data() : {});
+    const activos = (actual.listas[catalogKey] || []).map((x) => (x === oldValue ? nuevo : x));
+    const ocultos = (actual.archivados[catalogKey] || []).map((x) => (x === oldValue ? nuevo : x));
+
+    const limpio = normalizarEstructura({
+      listas: { ...actual.listas, [catalogKey]: activos },
+      archivados: { ...actual.archivados, [catalogKey]: ocultos },
+      updatedAt: new Date().toISOString()
+    });
+
+    tx.set(docRef, limpio, { merge: true });
+    return limpio;
   });
+
+  notificarCambio(actualizado);
+  return actualizado;
 };
 
 export const toggleArchiveCatalogItem = async (catalogKey, value, archivar = true) => {
-  const actual = await getMasterCatalogs();
-  const activos = actual.listas[catalogKey] || [];
-  const ocultos = actual.archivados[catalogKey] || [];
+  if (!DEFAULT_CATALOGS[catalogKey]) throw new Error(`Catálogo desconocido: ${catalogKey}`);
 
-  let nuevosActivos = activos;
-  let nuevosOcultos = ocultos;
+  const docRef = DOC_REF();
+  const actualizado = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    const actual = normalizarEstructura(snap.exists() ? snap.data() : {});
+    const activos = actual.listas[catalogKey] || [];
+    const ocultos = actual.archivados[catalogKey] || [];
 
-  if (archivar) {
-    if (activos.length <= 1) {
-      throw new Error('Debe permanecer al menos una opción activa en el catálogo.');
+    let nuevosActivos;
+    let nuevosOcultos;
+
+    if (archivar) {
+      if (activos.length <= 1) {
+        throw new Error('Debe permanecer al menos una opción activa en el catálogo.');
+      }
+      nuevosActivos = activos.filter((x) => x !== value);
+      nuevosOcultos = Array.from(new Set([...ocultos, value]));
+    } else {
+      nuevosOcultos = ocultos.filter((x) => x !== value);
+      nuevosActivos = Array.from(new Set([...activos, value]));
     }
-    nuevosActivos = activos.filter((x) => x !== value);
-    nuevosOcultos = Array.from(new Set([...ocultos, value]));
-  } else {
-    nuevosOcultos = ocultos.filter((x) => x !== value);
-    nuevosActivos = Array.from(new Set([...activos, value]));
-  }
 
-  return saveMasterCatalogs({
-    listas: { ...actual.listas, [catalogKey]: nuevosActivos },
-    archivados: { ...actual.archivados, [catalogKey]: nuevosOcultos }
+    const limpio = normalizarEstructura({
+      listas: { ...actual.listas, [catalogKey]: nuevosActivos },
+      archivados: { ...actual.archivados, [catalogKey]: nuevosOcultos },
+      updatedAt: new Date().toISOString()
+    });
+
+    tx.set(docRef, limpio, { merge: true });
+    return limpio;
   });
+
+  notificarCambio(actualizado);
+  return actualizado;
 };
