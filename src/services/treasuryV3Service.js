@@ -1,12 +1,29 @@
-﻿import { db } from '../config/firebase';
+import { db } from '../config/firebase';
 import {
   collection,
   doc,
   getDoc,
   getDocs,
+  query,
+  runTransaction,
+  serverTimestamp,
   setDoc,
-  updateDoc
+  where,
+  writeBatch
 } from 'firebase/firestore';
+import {
+  calcPctOfCents,
+  fromMinorUnits,
+  generateEntityId,
+  hoyCaracasISO,
+  normalizeTimestampSortKey,
+  parseOptionalMoney,
+  roundMoney,
+  toMinorUnits,
+  toRate4d,
+  toUsdCents,
+  toVesCents
+} from '../domain/finance/treasuryMath';
 
 export const ACCOUNT_TYPES = {
   CAJA_USD: { label: 'Caja Principal Efectivo USD', monedaDefault: 'USD', orden: 1 },
@@ -112,202 +129,240 @@ export const DEFAULT_ACCOUNTS_V3 = [
   }
 ];
 
-const round2 = (n) => Number((Number(n) || 0).toFixed(2));
+const VALID_MOVEMENT_TYPES = ['SALDO_INICIAL', 'INGRESO', 'EGRESO', 'TRANSFERENCIA'];
+const VALID_CURRENCIES = ['USD', 'BS'];
+const VALID_SENIAT_DOC_TYPES = ['FACTURA', 'NOTA_CREDITO', 'NOTA_DEBITO'];
+const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9_-]{8,100}$/;
+const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
-const hoyISO = () => new Date().toISOString().slice(0, 10);
-
-export const getTasaBcvActual = async () => {
-  try {
-    const snap = await getDoc(doc(db, 'igc_config', 'tesoreria_general'));
-    if (snap.exists()) {
-      const tasa = Number(snap.data()?.tasaBCV);
-      if (tasa > 0) return tasa;
-    }
-  } catch {
-    // Fallback
+function isValidCalendarDateISO(dateStr) {
+  if (typeof dateStr !== 'string' || !ISO_DATE_REGEX.test(dateStr)) {
+    return false;
   }
-  return 45.5;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function sortTreasuryAccounts(lista) {
+  return [...lista].sort((a, b) => {
+    const oa = ACCOUNT_TYPES[a.tipo]?.orden || 99;
+    const ob = ACCOUNT_TYPES[b.tipo]?.orden || 99;
+    if (oa !== ob) return oa - ob;
+    return String(a.nombre || '').localeCompare(String(b.nombre || ''));
+  });
+}
+
+function safeMinorUnitsOrZero(val) {
+  if (val === undefined || val === null || val === '') return 0;
+  try {
+    return toMinorUnits(val);
+  } catch {
+    return 0;
+  }
+}
+
+// ============================================================================
+// 0. TASA BCV OFICIAL (SIN VALORES FANTASMA)
+// ============================================================================
+export const getTasaBcvActual = async () => {
+  const snap = await getDoc(doc(db, 'igc_config', 'tesoreria_general'));
+  if (!snap.exists()) {
+    return null;
+  }
+  const raw = snap.data()?.tasaBCV;
+  if (
+    raw === null ||
+    raw === undefined ||
+    (typeof raw === 'string' && raw.trim() === '') ||
+    typeof raw === 'boolean'
+  ) {
+    return null;
+  }
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) {
+    return num;
+  }
+  return null;
 };
 
-export const saveTasaBcvActual = async (nuevaTasa) => {
+export const saveTasaBcvActual = async (nuevaTasa, usuarioActivo = null) => {
+  if (
+    nuevaTasa === null ||
+    nuevaTasa === undefined ||
+    (typeof nuevaTasa === 'string' && nuevaTasa.trim() === '') ||
+    typeof nuevaTasa === 'boolean'
+  ) {
+    throw new Error('Ingresa una tasa BCV válida mayor a 0.');
+  }
   const tasa = Number(nuevaTasa);
-  if (!tasa || tasa <= 0) throw new Error('Ingresa una tasa BCV válida mayor a 0.');
+  if (!Number.isFinite(tasa) || tasa <= 0) {
+    throw new Error('Ingresa una tasa BCV válida mayor a 0.');
+  }
+  toRate4d(nuevaTasa);
+
   await setDoc(
     doc(db, 'igc_config', 'tesoreria_general'),
-    { tasaBCV: tasa, tasaActualizadaAt: new Date().toISOString() },
+    {
+      tasaBCV: tasa,
+      tasaActualizadaAt: new Date().toISOString(),
+      tasaActualizadaAtServer: serverTimestamp(),
+      tasaActualizadaPor: usuarioActivo?.email || '',
+      tasaActualizadaPorUid: usuarioActivo?.uid || ''
+    },
     { merge: true }
   );
   return tasa;
 };
 
 export const getBaseMinimaUsd = (cuentas = []) => {
-  const caja = cuentas.find((c) => c.tipo === 'CAJA_USD');
-  return Number(caja?.baseMinimaUsd ?? 4000);
+  if (!Array.isArray(cuentas) || cuentas.length === 0) {
+    return 0;
+  }
+  let totalCents = 0;
+  for (const c of cuentas) {
+    if (!c || c.activa === false || c.tipo !== 'CAJA_USD') continue;
+    if (c.baseMinimaUsd === undefined || c.baseMinimaUsd === null || c.baseMinimaUsd === '') {
+      continue;
+    }
+    try {
+      const cents = toMinorUnits(c.baseMinimaUsd);
+      if (cents > 0) {
+        totalCents += cents;
+      }
+    } catch {
+      // Ignorar campo malformado individual
+    }
+  }
+  return fromMinorUnits(totalCents);
 };
 
 // ============================================================================
-// 1. GESTION DE CUENTAS DE TESORERIA (tesoreria_cuentas) + MIGRACION LEGACY
+// 1. GESTIÓN DE CUENTAS DE TESORERÍA (tesoreria_cuentas — LECTURA PURA)
 // ============================================================================
 export const getTreasuryAccountsV3 = async () => {
   const snap = await getDocs(collection(db, 'tesoreria_cuentas'));
-  if (!snap.empty) {
-    const lista = [];
-    snap.forEach((d) => lista.push({ id: d.id, ...d.data() }));
-    return lista.sort((a, b) => {
-      const oa = ACCOUNT_TYPES[a.tipo]?.orden || 99;
-      const ob = ACCOUNT_TYPES[b.tipo]?.orden || 99;
-      if (oa !== ob) return oa - ob;
-      return String(a.nombre || '').localeCompare(String(b.nombre || ''));
-    });
+  const lista = [];
+  snap.forEach((d) => lista.push({ id: d.id, ...d.data() }));
+  return sortTreasuryAccounts(lista);
+};
+
+export const seedDefaultTreasuryAccountsV3 = async () => {
+  const existentes = await getTreasuryAccountsV3();
+  if (existentes.length > 0) {
+    return existentes;
   }
 
-  // Inicializacion unica con migracion segura de saldos previos de igc_config/tesoreria_general
+  const batch = writeBatch(db);
   const ahora = new Date().toISOString();
-  let legacy = null;
-  try {
-    const legSnap = await getDoc(doc(db, 'igc_config', 'tesoreria_general'));
-    if (legSnap.exists()) legacy = legSnap.data();
-  } catch {
-    legacy = null;
-  }
-
-  const cuentasIniciales = DEFAULT_ACCOUNTS_V3.map((c) => ({
-    ...c,
-    baseMinimaUsd:
-      c.tipo === 'CAJA_USD'
-        ? Number(legacy?.cajaPrincipalUSD?.baseMinimaUSD ?? c.baseMinimaUsd ?? 4000)
-        : undefined,
-    createdAt: ahora,
-    updatedAt: ahora
-  }));
-
-  for (const cta of cuentasIniciales) {
-    const payload = { ...cta };
-    if (payload.baseMinimaUsd === undefined) delete payload.baseMinimaUsd;
-    await setDoc(doc(db, 'tesoreria_cuentas', cta.id), payload, { merge: true });
-  }
-
-  // Migrar saldos positivos existentes en legacy como SALDO_INICIAL auditado (solo si no hay movimientos aun)
-  try {
-    const movSnap = await getDocs(collection(db, 'tesoreria_movimientos'));
-    if (movSnap.empty && legacy) {
-      const tasaLeg = Number(legacy.tasaBCV) || 45.5;
-      const migrarSaldo = async (cuentaId, moneda, monto, concepto) => {
-        if (!monto || Number(monto) <= 0) return;
-        const movId = `mov-mig-${cuentaId}`;
-        const eqUsd = moneda === 'BS' ? round2(monto / tasaLeg) : round2(monto);
-        await setDoc(doc(db, 'tesoreria_movimientos', movId), {
-          id: movId,
-          fecha: hoyISO(),
-          tipo: 'SALDO_INICIAL',
-          cuentaId,
-          moneda,
-          montoOriginal: round2(monto),
-          tasaBcvAplicada: moneda === 'BS' ? tasaLeg : 1,
-          equivalenteUsd: eqUsd,
-          categoria: 'Saldo Inicial / Apertura',
-          concepto,
-          vinculadoPresupuesto: false,
-          presupuestoId: '',
-          presupuestoCodigo: '',
-          clienteNombre: '',
-          usuarioNombre: 'Migración Automática v3',
-          usuarioEmail: 'sistema@igcintegra.com',
-          anulado: false,
-          createdAt: ahora
-        });
-      };
-
-      const accMap = {
-        'acc-deivy': 'cta-custodia-deivy',
-        'acc-jesus-diaz': 'cta-custodia-jesus-diaz',
-        'acc-jesus-ramos': 'cta-custodia-jesus-ramos'
-      };
-      for (const acc of legacy.accionistas || []) {
-        const targetId = accMap[acc.id];
-        if (targetId && Number(acc.saldoCustodiaUSD) > 0) {
-          await migrarSaldo(
-            targetId,
-            'USD',
-            Number(acc.saldoCustodiaUSD),
-            `Saldo inicial migrado de ${acc.nombre}`
-          );
-        }
-      }
-      const platMap = {
-        'plat-binance': 'cta-plat-binance',
-        'plat-divisas-digital': 'cta-plat-digital'
-      };
-      for (const pl of legacy.plataformasUSD || []) {
-        const targetId = platMap[pl.id];
-        if (targetId && Number(pl.saldoUSD) > 0) {
-          await migrarSaldo(
-            targetId,
-            'USD',
-            Number(pl.saldoUSD),
-            `Saldo inicial migrado de ${pl.nombre}`
-          );
-        }
-      }
-      const bcoMap = {
-        'bco-venezuela': 'cta-bco-venezuela',
-        'bco-mercantil': 'cta-bco-mercantil'
-      };
-      for (const bco of legacy.bancosNacionalesBs || []) {
-        const targetId = bcoMap[bco.id];
-        if (targetId && Number(bco.saldoActualBs) > 0) {
-          await migrarSaldo(
-            targetId,
-            'BS',
-            Number(bco.saldoActualBs),
-            `Saldo inicial migrado de ${bco.nombre}`
-          );
-        }
-      }
+  const creadas = DEFAULT_ACCOUNTS_V3.map((c) => {
+    const payload = {
+      id: c.id,
+      nombre: c.nombre,
+      tipo: c.tipo,
+      moneda: c.moneda,
+      titular: c.titular,
+      detalle: c.detalle,
+      activa: c.activa !== false,
+      createdAt: ahora,
+      updatedAt: ahora,
+      createdAtServer: serverTimestamp(),
+      updatedAtServer: serverTimestamp()
+    };
+    if (c.tipo === 'CAJA_USD') {
+      payload.baseMinimaUsd = roundMoney(c.baseMinimaUsd ?? 4000);
     }
-  } catch (err) {
-    console.warn('Aviso en migración inicial de saldos:', err?.message || err);
-  }
+    batch.set(doc(db, 'tesoreria_cuentas', c.id), payload, { merge: true });
+    return payload;
+  });
 
-  return cuentasIniciales;
+  await batch.commit();
+  return sortTreasuryAccounts(creadas);
 };
 
 export const saveTreasuryAccountV3 = async (cuenta) => {
   const nombre = String(cuenta?.nombre || '').trim();
-  if (!nombre) throw new Error('El nombre de la cuenta es obligatorio.');
-  const tipo = cuenta.tipo || 'BANCO_BS';
-  const moneda = cuenta.moneda || ACCOUNT_TYPES[tipo]?.monedaDefault || 'USD';
-  const id =
-    cuenta.id ||
-    `cta-${tipo.toLowerCase().replace(/[^a-z0-9]/g, '')}-${Date.now().toString(36)}`;
+  if (!nombre) {
+    throw new Error('El nombre de la cuenta es obligatorio.');
+  }
+
+  const tipo = String(cuenta?.tipo || '').trim();
+  if (!Object.prototype.hasOwnProperty.call(ACCOUNT_TYPES, tipo)) {
+    throw new Error(`Tipo de cuenta inválido: "${tipo}".`);
+  }
+
+  const moneda = String(cuenta?.moneda || '').trim().toUpperCase();
+  if (!VALID_CURRENCIES.includes(moneda)) {
+    throw new Error(`Moneda de cuenta inválida: "${moneda}". Use USD o BS.`);
+  }
+
+  let baseMinimaFinal;
+  if (tipo === 'CAJA_USD') {
+    const rawBase = cuenta?.baseMinimaUsd ?? 0;
+    let baseCents;
+    try {
+      baseCents = toMinorUnits(rawBase);
+    } catch {
+      throw new Error('La base mínima en USD debe ser un monto numérico válido mayor o igual a 0.');
+    }
+    if (baseCents < 0) {
+      throw new Error('La base mínima en USD no puede ser negativa.');
+    }
+    baseMinimaFinal = fromMinorUnits(baseCents);
+  }
+
+  const esNueva = !cuenta?.id || !String(cuenta.id).trim();
+  const id = esNueva ? generateEntityId('cta') : String(cuenta.id).trim();
+  const ahora = new Date().toISOString();
+
   const payload = {
     id,
     nombre,
     tipo,
     moneda,
-    titular: String(cuenta.titular || 'IGC INTEGRA, C.A.').trim(),
-    detalle: String(cuenta.detalle || '').trim(),
-    activa: cuenta.activa !== false,
-    updatedAt: new Date().toISOString()
+    titular: String(cuenta?.titular || 'IGC INTEGRA, C.A.').trim(),
+    detalle: String(cuenta?.detalle || '').trim(),
+    activa: cuenta?.activa !== false,
+    updatedAt: ahora,
+    updatedAtServer: serverTimestamp()
   };
-  if (tipo === 'CAJA_USD') {
-    payload.baseMinimaUsd = Number(cuenta.baseMinimaUsd ?? 4000);
+
+  if (esNueva) {
+    payload.createdAt = ahora;
+    payload.createdAtServer = serverTimestamp();
   }
+
+  if (tipo === 'CAJA_USD') {
+    payload.baseMinimaUsd = baseMinimaFinal;
+  }
+
   await setDoc(doc(db, 'tesoreria_cuentas', id), payload, { merge: true });
   return payload;
 };
 
 // ============================================================================
-// 2. MOVIMIENTOS CONTABLES CON TASA BCV CONGELADA (tesoreria_movimientos)
+// 2. MOVIMIENTOS CONTABLES TRANSACCIONALES CON TASA BCV CONGELADA
 // ============================================================================
 export const getTreasuryMovementsV3 = async () => {
   const snap = await getDocs(collection(db, 'tesoreria_movimientos'));
   const lista = [];
   snap.forEach((d) => lista.push({ id: d.id, ...d.data() }));
   return lista.sort((a, b) => {
-    const fa = `${a.fecha || ''}T${a.createdAt || ''}`;
-    const fb = `${b.fecha || ''}T${b.createdAt || ''}`;
-    return fb.localeCompare(fa);
+    const fa = String(a.fecha || '');
+    const fb = String(b.fecha || '');
+    if (fa !== fb) {
+      return fb.localeCompare(fa);
+    }
+    const ta = normalizeTimestampSortKey(a.createdAtServer || a.createdAt);
+    const tb = normalizeTimestampSortKey(b.createdAtServer || b.createdAt);
+    return tb.localeCompare(ta);
   });
 };
 
@@ -320,7 +375,7 @@ export const registerTreasuryMovementV3 = async ({
   monedaDestino = '',
   montoOriginal,
   montoDestino = 0,
-  tasaBcvAplicada = 1,
+  tasaBcvAplicada = null,
   categoria = '',
   concepto = '',
   referencia = '',
@@ -329,140 +384,549 @@ export const registerTreasuryMovementV3 = async ({
   presupuestoCodigo = '',
   clienteNombre = '',
   tipoPago = 'OTRO',
+  idempotencyKey = null,
   usuarioActivo = null
-}) => {
-  const monto = Number(montoOriginal);
-  if (!cuentaId) throw new Error('Debes seleccionar una cuenta.');
-  if (!monto || monto <= 0) throw new Error('El monto debe ser mayor a cero.');
-  if (!String(concepto || '').trim()) throw new Error('Indica un concepto o descripción.');
-
-  const tasa = moneda === 'BS' || monedaDestino === 'BS' ? Number(tasaBcvAplicada) : 1;
-  if ((moneda === 'BS' || monedaDestino === 'BS') && (!tasa || tasa <= 0)) {
-    throw new Error('Debes indicar la tasa BCV vigente para movimientos en bolívares.');
+} = {}) => {
+  if (!VALID_MOVEMENT_TYPES.includes(tipo)) {
+    throw new Error(
+      `Tipo de movimiento inválido: "${tipo}". Permitidos: ${VALID_MOVEMENT_TYPES.join(', ')}.`
+    );
   }
 
-  let equivalenteUsd = moneda === 'BS' ? round2(monto / tasa) : round2(monto);
-  let montoDestFinal = 0;
+  const cuentaOrigClean = String(cuentaId || '').trim();
+  if (!cuentaOrigClean) {
+    throw new Error('Debes seleccionar una cuenta origen válida.');
+  }
 
+  const fechaFinal = fecha ? String(fecha).trim() : hoyCaracasISO();
+  if (!isValidCalendarDateISO(fechaFinal)) {
+    throw new Error(`Fecha contable inválida: "${fechaFinal}". Use formato real YYYY-MM-DD.`);
+  }
+
+  const monedaClean = String(moneda || '').trim().toUpperCase();
+  if (!VALID_CURRENCIES.includes(monedaClean)) {
+    throw new Error(`Moneda inválida: "${moneda}". Use USD o BS.`);
+  }
+
+  let montoCents;
+  try {
+    montoCents = toMinorUnits(montoOriginal);
+  } catch {
+    throw new Error('El monto del movimiento debe ser un número válido mayor a cero.');
+  }
+  if (montoCents <= 0) {
+    throw new Error('El monto debe ser mayor a cero.');
+  }
+
+  const conceptoClean = String(concepto || '').trim();
+  if (!conceptoClean) {
+    throw new Error('Indica un concepto o descripción para el asiento.');
+  }
+
+  const cuentaDestClean = tipo === 'TRANSFERENCIA' ? String(cuentaDestinoId || '').trim() : '';
   if (tipo === 'TRANSFERENCIA') {
-    if (!cuentaDestinoId || cuentaDestinoId === cuentaId) {
+    if (!cuentaDestClean || cuentaDestClean === cuentaOrigClean) {
       throw new Error('Selecciona una cuenta destino diferente a la cuenta origen.');
     }
-    if (Number(montoDestino) > 0) {
-      montoDestFinal = round2(montoDestino);
-    } else if (moneda === monedaDestino || !monedaDestino) {
-      montoDestFinal = round2(monto);
-    } else if (moneda === 'USD' && monedaDestino === 'BS') {
-      montoDestFinal = round2(monto * tasa);
-    } else if (moneda === 'BS' && monedaDestino === 'USD') {
-      montoDestFinal = round2(monto / tasa);
+  }
+
+  const tieneIdempotencyKey =
+    idempotencyKey !== null &&
+    idempotencyKey !== undefined &&
+    String(idempotencyKey) !== '';
+  let idemStr = '';
+  if (tieneIdempotencyKey) {
+    idemStr = String(idempotencyKey);
+    if (!IDEMPOTENCY_KEY_REGEX.test(idemStr)) {
+      throw new Error(
+        'idempotencyKey inválido: debe tener entre 8 y 100 caracteres (A-Z, a-z, 0-9, _ o -).'
+      );
     }
   }
 
-  const id = `mov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const payload = {
-    id,
-    tipo,
-    fecha: fecha || hoyISO(),
-    cuentaId,
-    cuentaDestinoId: tipo === 'TRANSFERENCIA' ? cuentaDestinoId : '',
-    moneda,
-    monedaDestino: tipo === 'TRANSFERENCIA' ? (monedaDestino || moneda) : '',
-    montoOriginal: round2(monto),
-    montoDestino: tipo === 'TRANSFERENCIA' ? montoDestFinal : 0,
-    tasaBcvAplicada: tasa,
-    equivalenteUsd,
-    categoria: String(categoria || (tipo === 'SALDO_INICIAL' ? 'Saldo Inicial / Apertura' : tipo === 'TRANSFERENCIA' ? 'Transferencia Interna' : 'General')).trim(),
-    concepto: String(concepto).trim(),
-    referencia: String(referencia || '').trim(),
-    vinculadoPresupuesto: Boolean(vinculadoPresupuesto && presupuestoId),
-    presupuestoId: vinculadoPresupuesto && presupuestoId ? presupuestoId : '',
-    presupuestoCodigo: vinculadoPresupuesto && presupuestoId ? String(presupuestoCodigo || '') : '',
-    clienteNombre: String(clienteNombre || '').trim(),
-    tipoPago: vinculadoPresupuesto ? tipoPago : 'OTRO',
-    usuarioNombre: usuarioActivo?.nombre || 'Usuario Activo',
-    usuarioEmail: usuarioActivo?.email || '',
-    anulado: false,
-    createdAt: new Date().toISOString()
-  };
+  const movId = tieneIdempotencyKey ? `mov-idem-${idemStr}` : generateEntityId('mov');
 
-  await setDoc(doc(db, 'tesoreria_movimientos', id), payload);
-  return payload;
-};
+  const tieneVinculo = Boolean(vinculadoPresupuesto && String(presupuestoId || '').trim());
+  const presIdClean = tieneVinculo ? String(presupuestoId).trim() : '';
+  let presRef = null;
+  if (tieneVinculo) {
+    if (presIdClean.startsWith('m6-')) {
+      presRef = doc(db, 'budgets', presIdClean.slice(3));
+    } else if (presIdClean.startsWith('m12-')) {
+      presRef = doc(db, 'salesQuotes', presIdClean.slice(4));
+    } else {
+      presRef = doc(db, 'presupuestos_maestro', presIdClean);
+    }
+  }
 
-export const annulTreasuryMovementV3 = async (movId, usuarioActivo = null, motivo = 'Reversión solicitada por usuario') => {
-  if (!movId) throw new Error('Movimiento inválido.');
-  await updateDoc(doc(db, 'tesoreria_movimientos', movId), {
-    anulado: true,
-    motivoAnulacion: String(motivo || 'Reversión').trim(),
-    anuladoPor: usuarioActivo?.email || usuarioActivo?.nombre || 'Usuario',
-    anuladoAt: new Date().toISOString()
+  return runTransaction(db, async (tx) => {
+    const movRef = doc(db, 'tesoreria_movimientos', movId);
+
+    // 1. LECTURAS TRANSACCIONALES ESTRICTAMENTE ANTES DE ESCRIBIR
+    if (tieneIdempotencyKey) {
+      const existingSnap = await tx.get(movRef);
+      if (existingSnap.exists()) {
+        return {
+          ...existingSnap.data(),
+          id: existingSnap.id,
+          _idempotentReplay: true
+        };
+      }
+    }
+
+    const configSnap = await tx.get(doc(db, 'igc_config', 'tesoreria_general'));
+    const ctaOrigSnap = await tx.get(doc(db, 'tesoreria_cuentas', cuentaOrigClean));
+    const ctaDestSnap =
+      tipo === 'TRANSFERENCIA'
+        ? await tx.get(doc(db, 'tesoreria_cuentas', cuentaDestClean))
+        : null;
+    const presSnap = presRef ? await tx.get(presRef) : null;
+
+    // 2. VALIDACIONES DE NEGOCIO Y PERÍODO CONTABLE
+    const lockedBeforeDate = configSnap.exists()
+      ? String(configSnap.data()?.lockedBeforeDate || '').trim()
+      : '';
+    if (lockedBeforeDate && fechaFinal <= lockedBeforeDate) {
+      throw new Error(
+        `El período contable hasta ${lockedBeforeDate} está cerrado. No se permiten asientos con fecha ${fechaFinal}.`
+      );
+    }
+
+    if (!ctaOrigSnap.exists()) {
+      throw new Error('La cuenta origen seleccionada no existe en Tesorería.');
+    }
+    const cuentaOrig = ctaOrigSnap.data() || {};
+    if (cuentaOrig.activa === false) {
+      throw new Error('La cuenta origen seleccionada se encuentra inactiva.');
+    }
+    if (cuentaOrig.moneda !== monedaClean) {
+      throw new Error(
+        `La moneda del movimiento (${monedaClean}) no coincide con la moneda de la cuenta (${cuentaOrig.moneda}).`
+      );
+    }
+
+    let monedaDestFinal = '';
+    if (tipo === 'TRANSFERENCIA') {
+      if (!ctaDestSnap || !ctaDestSnap.exists()) {
+        throw new Error('La cuenta destino seleccionada no existe en Tesorería.');
+      }
+      const cuentaDest = ctaDestSnap.data() || {};
+      if (cuentaDest.activa === false) {
+        throw new Error('La cuenta destino seleccionada se encuentra inactiva.');
+      }
+      const monedaDestInput = String(monedaDestino || '').trim().toUpperCase();
+      monedaDestFinal = monedaDestInput || cuentaDest.moneda;
+      if (!VALID_CURRENCIES.includes(monedaDestFinal) || monedaDestFinal !== cuentaDest.moneda) {
+        throw new Error(
+          `La moneda destino (${monedaDestFinal}) no coincide con la moneda de la cuenta destino (${cuentaDest.moneda}).`
+        );
+      }
+    }
+
+    if (tieneVinculo) {
+      if (!presSnap || !presSnap.exists()) {
+        throw new Error('El presupuesto vinculado no existe.');
+      }
+      const presData = presSnap.data() || {};
+      const estPres = normalizeState(
+        presData.estado ?? presData.estadoComercial ?? presData.estadoCotizacion ?? 'EMITIDO'
+      );
+      if (estPres === 'ANULADO' || estPres === 'RECHAZADO') {
+        throw new Error(
+          `No se pueden vincular movimientos a un presupuesto en estado ${estPres}.`
+        );
+      }
+    }
+
+    // 3. CÁLCULOS ARITMÉTICOS EXACTOS EN CENTAVOS + BIGINT
+    const requiereTasa =
+      monedaClean === 'BS' || (tipo === 'TRANSFERENCIA' && monedaDestFinal === 'BS');
+
+    let rate4d = 10_000;
+    let tasaFinal = 1;
+    if (requiereTasa) {
+      if (
+        tasaBcvAplicada === null ||
+        tasaBcvAplicada === undefined ||
+        (typeof tasaBcvAplicada === 'string' && tasaBcvAplicada.trim() === '')
+      ) {
+        throw new Error('Debes indicar la tasa BCV vigente para movimientos en bolívares.');
+      }
+      try {
+        rate4d = toRate4d(tasaBcvAplicada);
+      } catch {
+        throw new Error('La tasa BCV aplicada debe ser un número válido estrictamente mayor a 0.');
+      }
+      tasaFinal = Number(tasaBcvAplicada);
+    }
+
+    const equivalenteUsdCents = toUsdCents(montoCents, monedaClean, rate4d);
+    let montoDestCents = 0;
+    let equivalenteUsdDestinoCents = 0;
+    let diffRealizadoCents = 0;
+
+    if (tipo === 'TRANSFERENCIA') {
+      if (monedaClean === monedaDestFinal) {
+        montoDestCents = montoCents;
+        equivalenteUsdDestinoCents = equivalenteUsdCents;
+        diffRealizadoCents = 0;
+      } else {
+        const tieneMontoDestInformado =
+          montoDestino !== undefined &&
+          montoDestino !== null &&
+          !(typeof montoDestino === 'string' && montoDestino.trim() === '') &&
+          Number(montoDestino) !== 0;
+
+        if (tieneMontoDestInformado) {
+          try {
+            montoDestCents = toMinorUnits(montoDestino);
+          } catch {
+            throw new Error('El monto recibido en destino es inválido.');
+          }
+          if (montoDestCents <= 0) {
+            throw new Error('El monto recibido en destino debe ser mayor a cero.');
+          }
+        } else if (monedaClean === 'USD' && monedaDestFinal === 'BS') {
+          montoDestCents = toVesCents(montoCents, rate4d);
+        } else {
+          montoDestCents = toUsdCents(montoCents, 'BS', rate4d);
+        }
+
+        if (montoDestCents <= 0) {
+          throw new Error('El monto convertido para la cuenta destino debe ser mayor a cero.');
+        }
+
+        equivalenteUsdDestinoCents = toUsdCents(montoDestCents, monedaDestFinal, rate4d);
+        diffRealizadoCents = equivalenteUsdDestinoCents - equivalenteUsdCents;
+      }
+    }
+
+    const payload = {
+      id: movId,
+      tipo,
+      fecha: fechaFinal,
+      cuentaId: cuentaOrigClean,
+      cuentaDestinoId: tipo === 'TRANSFERENCIA' ? cuentaDestClean : '',
+      moneda: monedaClean,
+      monedaDestino: tipo === 'TRANSFERENCIA' ? monedaDestFinal : '',
+      montoOriginal: fromMinorUnits(montoCents),
+      montoDestino: tipo === 'TRANSFERENCIA' ? fromMinorUnits(montoDestCents) : 0,
+      tasaBcvAplicada: tasaFinal,
+      equivalenteUsd: fromMinorUnits(equivalenteUsdCents),
+      equivalenteUsdDestino:
+        tipo === 'TRANSFERENCIA' ? fromMinorUnits(equivalenteUsdDestinoCents) : 0,
+      diferencialCambiarioRealizadoUsd:
+        tipo === 'TRANSFERENCIA' ? fromMinorUnits(diffRealizadoCents) : 0,
+      categoria: String(
+        categoria ||
+          (tipo === 'SALDO_INICIAL'
+            ? 'Saldo Inicial / Apertura'
+            : tipo === 'TRANSFERENCIA'
+            ? 'Transferencia Interna'
+            : 'General')
+      ).trim(),
+      concepto: conceptoClean,
+      referencia: String(referencia || '').trim(),
+      vinculadoPresupuesto: tieneVinculo,
+      presupuestoId: tieneVinculo ? presIdClean : '',
+      presupuestoCodigo: tieneVinculo ? String(presupuestoCodigo || '').trim() : '',
+      clienteNombre: String(clienteNombre || '').trim(),
+      tipoPago: tieneVinculo ? tipoPago : 'OTRO',
+      usuarioUid: usuarioActivo?.uid || '',
+      usuarioNombre: usuarioActivo?.nombre || 'Usuario Activo',
+      usuarioEmail: usuarioActivo?.email || '',
+      anulado: false,
+      createdAt: new Date().toISOString(),
+      createdAtServer: serverTimestamp()
+    };
+
+    if (tieneIdempotencyKey) {
+      payload.idempotencyKey = idemStr;
+    }
+
+    tx.set(movRef, payload);
+    return payload;
   });
 };
 
-// ============================================================================
-// 3. MOTOR DE CALCULO CONTABLE EXACTO (CERO DUPLICACION DE SALDOS)
-// ============================================================================
-export const computeTreasurySnapshotV3 = (cuentas = [], movimientos = [], tasaBcvActual = 45.5, presupuestos = []) => {
-  const tasa = Number(tasaBcvActual) > 0 ? Number(tasaBcvActual) : 45.5;
-  const saldosPorCuenta = {};
-
-  for (const cta of cuentas) {
-    saldosPorCuenta[cta.id] = {
-      ...cta,
-      saldoInicial: 0,
-      ingresos: 0,
-      egresos: 0,
-      transferenciasEntrantes: 0,
-      transferenciasSalientes: 0,
-      saldoActual: 0,
-      equivalenteUsd: 0
-    };
+export const annulTreasuryMovementV3 = async (movId, usuarioActivo = null, motivo = '') => {
+  const idClean = String(movId || '').trim();
+  if (!idClean) {
+    throw new Error('Identificador de movimiento inválido.');
   }
 
-  let ingresosOperativosUsd = 0;
-  let egresosOperativosUsd = 0;
-  let saldosInicialesUsd = 0;
+  const motivoClean = String(motivo || '').trim();
+  if (motivoClean.length < 10) {
+    throw new Error('El motivo de anulación es obligatorio y debe tener al menos 10 caracteres.');
+  }
 
-  for (const m of movimientos) {
-    if (!m || m.anulado) continue;
-    const monto = Number(m.montoOriginal) || 0;
-    const eqUsd = Number(m.equivalenteUsd) || 0;
-    const ctaOrig = saldosPorCuenta[m.cuentaId];
+  const resultado = await runTransaction(db, async (tx) => {
+    const movRef = doc(db, 'tesoreria_movimientos', idClean);
+    const configRef = doc(db, 'igc_config', 'tesoreria_general');
 
-    if (m.tipo === 'SALDO_INICIAL') {
-      if (ctaOrig) {
-        ctaOrig.saldoInicial += monto;
-        ctaOrig.saldoActual += monto;
-      }
-      saldosInicialesUsd += eqUsd;
-    } else if (m.tipo === 'INGRESO') {
-      if (ctaOrig) {
-        ctaOrig.ingresos += monto;
-        ctaOrig.saldoActual += monto;
-      }
-      ingresosOperativosUsd += eqUsd;
-    } else if (m.tipo === 'EGRESO') {
-      if (ctaOrig) {
-        ctaOrig.egresos += monto;
-        ctaOrig.saldoActual -= monto;
-      }
-      egresosOperativosUsd += eqUsd;
-    } else if (m.tipo === 'TRANSFERENCIA') {
-      if (ctaOrig) {
-        ctaOrig.transferenciasSalientes += monto;
-        ctaOrig.saldoActual -= monto;
-      }
-      const ctaDest = saldosPorCuenta[m.cuentaDestinoId];
-      if (ctaDest) {
-        const montoDest = Number(m.montoDestino) || monto;
-        ctaDest.transferenciasEntrantes += montoDest;
-        ctaDest.saldoActual += montoDest;
+    const movSnap = await tx.get(movRef);
+    const configSnap = await tx.get(configRef);
+
+    if (!movSnap.exists()) {
+      throw new Error('El movimiento contable a anular no existe.');
+    }
+
+    const mov = movSnap.data() || {};
+    if (mov.anulado === true) {
+      throw new Error('Este movimiento ya se encuentra anulado.');
+    }
+
+    const lockedBeforeDate = configSnap.exists()
+      ? String(configSnap.data()?.lockedBeforeDate || '').trim()
+      : '';
+    if (lockedBeforeDate && mov.fecha && String(mov.fecha) <= lockedBeforeDate) {
+      throw new Error(
+        `No se puede anular un movimiento en período fiscal cerrado (<= ${lockedBeforeDate}).`
+      );
+    }
+
+    const updateFields = {
+      anulado: true,
+      motivoAnulacion: motivoClean,
+      anuladoPorUid: usuarioActivo?.uid || '',
+      anuladoPor: usuarioActivo?.email || usuarioActivo?.nombre || 'Usuario',
+      anuladoAt: new Date().toISOString(),
+      anuladoAtServer: serverTimestamp()
+    };
+
+    tx.update(movRef, updateFields);
+    return { ...mov, id: idClean, ...updateFields };
+  });
+
+  if (typeof globalThis.window?.registrarAuditoriaIGC === 'function') {
+    try {
+      await globalThis.window.registrarAuditoriaIGC({
+        modulo: 'Módulo 1 — Tesorería Multi-Caja v3',
+        tipoRegistro: `Anulación de ${resultado.tipo || 'MOVIMIENTO'}`,
+        codigo: idClean,
+        nombre: resultado.concepto || idClean,
+        detalle: `Monto: ${resultado.moneda || ''} ${resultado.montoOriginal ?? 0} | Motivo: ${motivoClean}`,
+        usuario: usuarioActivo
+      });
+    } catch {
+      // No interrumpir promesa principal si falla el registro secundario de auditoría
+    }
+  }
+
+  return resultado;
+};
+
+// ============================================================================
+// 3. MOTOR DE CÁLCULO CONTABLE RECONCILIADO AL CENTAVO
+// ============================================================================
+export const computeTreasurySnapshotV3 = (
+  cuentas = [],
+  movimientos = [],
+  tasaBcvActual = null,
+  presupuestos = []
+) => {
+  let currentRate4d = null;
+  let tasaNormalizada = null;
+
+  if (
+    tasaBcvActual !== null &&
+    tasaBcvActual !== undefined &&
+    !(typeof tasaBcvActual === 'string' && tasaBcvActual.trim() === '') &&
+    typeof tasaBcvActual !== 'boolean'
+  ) {
+    const numTasa = Number(tasaBcvActual);
+    if (Number.isFinite(numTasa) && numTasa > 0) {
+      try {
+        currentRate4d = toRate4d(tasaBcvActual);
+        tasaNormalizada = numTasa;
+      } catch {
+        currentRate4d = null;
+        tasaNormalizada = null;
       }
     }
   }
 
-  const totalesGrupo = {
+  const tasaBcvValida = currentRate4d !== null;
+  const alertasSet = new Set();
+  const movimientosCuentaHuerfana = [];
+
+  if (!tasaBcvValida) {
+    alertasSet.add('TASA_BCV_NO_CONFIGURADA');
+  }
+
+  const saldosPorCuenta = {};
+  for (const cta of cuentas || []) {
+    if (!cta || !cta.id) continue;
+    saldosPorCuenta[cta.id] = {
+      ...cta,
+      saldoInicialCents: 0,
+      ingresosCents: 0,
+      egresosCents: 0,
+      transferenciasEntrantesCents: 0,
+      transferenciasSalientesCents: 0,
+      saldoActualCents: 0,
+      costoHistoricoUsdCents: 0
+    };
+  }
+
+  let ingresosOperativosUsdCents = 0;
+  let egresosOperativosUsdCents = 0;
+  let saldosInicialesUsdCents = 0;
+  let diferencialCambiarioRealizadoCents = 0;
+
+  const resolverEquivalenteUsdMovCents = (m, montoCents, monedaMov) => {
+    if (m.equivalenteUsd !== undefined && m.equivalenteUsd !== null && m.equivalenteUsd !== '') {
+      return safeMinorUnitsOrZero(m.equivalenteUsd);
+    }
+    if (monedaMov === 'USD') {
+      return montoCents;
+    }
+    if (Number(m.tasaBcvAplicada) > 0) {
+      try {
+        return toUsdCents(montoCents, 'BS', toRate4d(m.tasaBcvAplicada));
+      } catch {
+        return 0;
+      }
+    }
+    return 0;
+  };
+
+  for (const m of movimientos || []) {
+    if (!m || m.anulado) continue;
+
+    const montoCents = safeMinorUnitsOrZero(m.montoOriginal);
+    const ctaOrig = saldosPorCuenta[m.cuentaId];
+    const monedaOrig = String(m.moneda || ctaOrig?.moneda || 'USD').toUpperCase();
+    const eqUsdCents = resolverEquivalenteUsdMovCents(m, montoCents, monedaOrig);
+
+    if (m.tipo === 'SALDO_INICIAL') {
+      if (!ctaOrig) {
+        movimientosCuentaHuerfana.push({
+          id: m.id,
+          tipo: m.tipo,
+          cuentaId: m.cuentaId || '',
+          cuentaDestinoId: '',
+          moneda: monedaOrig,
+          montoOriginal: fromMinorUnits(montoCents),
+          equivalenteUsd: fromMinorUnits(eqUsdCents)
+        });
+        alertasSet.add('MOVIMIENTO_CUENTA_HUERFANA');
+        continue;
+      }
+      ctaOrig.saldoInicialCents += montoCents;
+      ctaOrig.saldoActualCents += montoCents;
+      ctaOrig.costoHistoricoUsdCents += eqUsdCents;
+      saldosInicialesUsdCents += eqUsdCents;
+    } else if (m.tipo === 'INGRESO') {
+      if (!ctaOrig) {
+        movimientosCuentaHuerfana.push({
+          id: m.id,
+          tipo: m.tipo,
+          cuentaId: m.cuentaId || '',
+          cuentaDestinoId: '',
+          moneda: monedaOrig,
+          montoOriginal: fromMinorUnits(montoCents),
+          equivalenteUsd: fromMinorUnits(eqUsdCents)
+        });
+        alertasSet.add('MOVIMIENTO_CUENTA_HUERFANA');
+        continue;
+      }
+      ctaOrig.ingresosCents += montoCents;
+      ctaOrig.saldoActualCents += montoCents;
+      ctaOrig.costoHistoricoUsdCents += eqUsdCents;
+      ingresosOperativosUsdCents += eqUsdCents;
+    } else if (m.tipo === 'EGRESO') {
+      if (!ctaOrig) {
+        movimientosCuentaHuerfana.push({
+          id: m.id,
+          tipo: m.tipo,
+          cuentaId: m.cuentaId || '',
+          cuentaDestinoId: '',
+          moneda: monedaOrig,
+          montoOriginal: fromMinorUnits(montoCents),
+          equivalenteUsd: fromMinorUnits(eqUsdCents)
+        });
+        alertasSet.add('MOVIMIENTO_CUENTA_HUERFANA');
+        continue;
+      }
+      ctaOrig.egresosCents += montoCents;
+      ctaOrig.saldoActualCents -= montoCents;
+      ctaOrig.costoHistoricoUsdCents -= eqUsdCents;
+      egresosOperativosUsdCents += eqUsdCents;
+    } else if (m.tipo === 'TRANSFERENCIA') {
+      const ctaDest = saldosPorCuenta[m.cuentaDestinoId];
+      if (!ctaOrig || !ctaDest) {
+        movimientosCuentaHuerfana.push({
+          id: m.id,
+          tipo: m.tipo,
+          cuentaId: m.cuentaId || '',
+          cuentaDestinoId: m.cuentaDestinoId || '',
+          moneda: monedaOrig,
+          montoOriginal: fromMinorUnits(montoCents),
+          equivalenteUsd: fromMinorUnits(eqUsdCents)
+        });
+        alertasSet.add('MOVIMIENTO_CUENTA_HUERFANA');
+        continue;
+      }
+
+      const monedaDest = String(m.monedaDestino || ctaDest.moneda || monedaOrig).toUpperCase();
+      const esMultimoneda = monedaOrig !== monedaDest;
+
+      let montoDestCents = 0;
+      if (esMultimoneda) {
+        const tieneDestino =
+          m.montoDestino !== undefined &&
+          m.montoDestino !== null &&
+          !(typeof m.montoDestino === 'string' && m.montoDestino.trim() === '');
+        if (!tieneDestino) {
+          alertasSet.add('TRANSFERENCIA_MULTIMONEDA_SIN_DESTINO');
+          continue;
+        }
+        montoDestCents = safeMinorUnitsOrZero(m.montoDestino);
+        if (montoDestCents <= 0) {
+          alertasSet.add('TRANSFERENCIA_MULTIMONEDA_SIN_DESTINO');
+          continue;
+        }
+      } else {
+        const rawDest = safeMinorUnitsOrZero(m.montoDestino);
+        montoDestCents = rawDest > 0 ? rawDest : montoCents;
+      }
+
+      let eqUsdDestinoCents;
+      const tieneEqUsdDest =
+        m.equivalenteUsdDestino !== undefined &&
+        m.equivalenteUsdDestino !== null &&
+        !(typeof m.equivalenteUsdDestino === 'string' && m.equivalenteUsdDestino.trim() === '');
+
+      if (tieneEqUsdDest) {
+        eqUsdDestinoCents = safeMinorUnitsOrZero(m.equivalenteUsdDestino);
+      } else if (!esMultimoneda && montoDestCents === montoCents) {
+        eqUsdDestinoCents = eqUsdCents;
+      } else if (monedaDest === 'USD') {
+        eqUsdDestinoCents = montoDestCents;
+      } else if (Number(m.tasaBcvAplicada) > 0) {
+        try {
+          eqUsdDestinoCents = toUsdCents(montoDestCents, 'BS', toRate4d(m.tasaBcvAplicada));
+        } catch {
+          eqUsdDestinoCents = eqUsdCents;
+        }
+      } else {
+        eqUsdDestinoCents = eqUsdCents;
+      }
+
+      ctaOrig.transferenciasSalientesCents += montoCents;
+      ctaOrig.saldoActualCents -= montoCents;
+      ctaOrig.costoHistoricoUsdCents -= eqUsdCents;
+
+      ctaDest.transferenciasEntrantesCents += montoDestCents;
+      ctaDest.saldoActualCents += montoDestCents;
+      ctaDest.costoHistoricoUsdCents += eqUsdDestinoCents;
+
+      diferencialCambiarioRealizadoCents += eqUsdDestinoCents - eqUsdCents;
+    }
+  }
+
+  const totalesGrupoCents = {
     CAJA_USD: 0,
     CAJA_BS_ORIGINAL: 0,
     CAJA_BS_USD: 0,
@@ -472,80 +936,130 @@ export const computeTreasurySnapshotV3 = (cuentas = [], movimientos = [], tasaBc
     PLATAFORMA_DIGITAL_USD: 0
   };
 
+  let saldoCuentasInactivasUsdCents = 0;
+  let variacionNoRealizadaActivasCents = 0;
+
   const cuentasCalculadas = Object.values(saldosPorCuenta).map((c) => {
-    const saldoActual = round2(c.saldoActual);
-    const eqUsd = c.moneda === 'BS' ? round2(saldoActual / tasa) : saldoActual;
+    const esBs = c.moneda === 'BS';
+    const eqUsdCents = esBs
+      ? tasaBcvValida
+        ? toUsdCents(c.saldoActualCents, 'BS', currentRate4d)
+        : 0
+      : c.saldoActualCents;
+
     if (c.activa !== false) {
-      if (c.tipo === 'CAJA_USD') totalesGrupo.CAJA_USD += eqUsd;
-      else if (c.tipo === 'CAJA_BS') {
-        totalesGrupo.CAJA_BS_ORIGINAL += saldoActual;
-        totalesGrupo.CAJA_BS_USD += eqUsd;
+      if (c.tipo === 'CAJA_USD') {
+        totalesGrupoCents.CAJA_USD += eqUsdCents;
+      } else if (c.tipo === 'CAJA_BS') {
+        totalesGrupoCents.CAJA_BS_ORIGINAL += c.saldoActualCents;
+        totalesGrupoCents.CAJA_BS_USD += eqUsdCents;
       } else if (c.tipo === 'BANCO_BS') {
-        totalesGrupo.BANCO_BS_ORIGINAL += saldoActual;
-        totalesGrupo.BANCO_BS_USD += eqUsd;
+        totalesGrupoCents.BANCO_BS_ORIGINAL += c.saldoActualCents;
+        totalesGrupoCents.BANCO_BS_USD += eqUsdCents;
       } else if (c.tipo === 'CUSTODIA_ACCIONISTA') {
-        totalesGrupo.CUSTODIA_ACCIONISTA_USD += eqUsd;
+        totalesGrupoCents.CUSTODIA_ACCIONISTA_USD += eqUsdCents;
       } else if (c.tipo === 'PLATAFORMA_DIGITAL') {
-        totalesGrupo.PLATAFORMA_DIGITAL_USD += eqUsd;
+        totalesGrupoCents.PLATAFORMA_DIGITAL_USD += eqUsdCents;
       }
+
+      if (tasaBcvValida) {
+        variacionNoRealizadaActivasCents += eqUsdCents - c.costoHistoricoUsdCents;
+      }
+    } else if (c.saldoActualCents !== 0) {
+      saldoCuentasInactivasUsdCents += eqUsdCents;
+      alertasSet.add('CUENTA_INACTIVA_CON_SALDO');
     }
+
+    const {
+      saldoInicialCents,
+      ingresosCents,
+      egresosCents,
+      transferenciasEntrantesCents,
+      transferenciasSalientesCents,
+      saldoActualCents,
+      costoHistoricoUsdCents,
+      ...restCuenta
+    } = c;
+
     return {
-      ...c,
-      saldoInicial: round2(c.saldoInicial),
-      ingresos: round2(c.ingresos),
-      egresos: round2(c.egresos),
-      saldoActual,
-      equivalenteUsd: eqUsd
+      ...restCuenta,
+      saldoInicial: fromMinorUnits(saldoInicialCents),
+      ingresos: fromMinorUnits(ingresosCents),
+      egresos: fromMinorUnits(egresosCents),
+      transferenciasEntrantes: fromMinorUnits(transferenciasEntrantesCents),
+      transferenciasSalientes: fromMinorUnits(transferenciasSalientesCents),
+      saldoActual: fromMinorUnits(saldoActualCents),
+      costoHistoricoUsd: fromMinorUnits(costoHistoricoUsdCents),
+      equivalenteUsd: fromMinorUnits(eqUsdCents)
     };
   });
 
-  const liquidezTotalUsd = round2(
-    totalesGrupo.CAJA_USD +
-      totalesGrupo.CAJA_BS_USD +
-      totalesGrupo.BANCO_BS_USD +
-      totalesGrupo.CUSTODIA_ACCIONISTA_USD +
-      totalesGrupo.PLATAFORMA_DIGITAL_USD
-  );
+  const liquidezTotalUsdCents =
+    totalesGrupoCents.CAJA_USD +
+    totalesGrupoCents.CAJA_BS_USD +
+    totalesGrupoCents.BANCO_BS_USD +
+    totalesGrupoCents.CUSTODIA_ACCIONISTA_USD +
+    totalesGrupoCents.PLATAFORMA_DIGITAL_USD;
 
   const baseMinimaUsd = getBaseMinimaUsd(cuentas);
-  const efectivoLibreUsd = round2(Math.max(0, liquidezTotalUsd - baseMinimaUsd));
-  const deficitReservaUsd = round2(Math.max(0, baseMinimaUsd - liquidezTotalUsd));
+  const baseMinimaCents = toMinorUnits(baseMinimaUsd);
+  const cajaFisicaUsdCents = totalesGrupoCents.CAJA_USD;
 
-  // Calcular CxC consolidada de presupuestos activos
-  const presupuestosEnriquecidos = enrichBudgetsWithTreasury(presupuestos, movimientos);
-  const totalPorCobrarUsd = round2(
-    presupuestosEnriquecidos
-      .filter((p) => ['APROBADO', 'EN_EJECUCION', 'EJECUTADO', 'FACTURADO'].includes(p.estado))
-      .reduce((acc, p) => acc + p.saldoPendienteUsd, 0)
+  const efectivoLibreCajaUsd = fromMinorUnits(Math.max(0, cajaFisicaUsdCents - baseMinimaCents));
+  const deficitReservaCajaUsd = fromMinorUnits(Math.max(0, baseMinimaCents - cajaFisicaUsdCents));
+  const liquidezLibreConsolidadaUsd = fromMinorUnits(
+    Math.max(0, liquidezTotalUsdCents - baseMinimaCents)
+  );
+  const deficitReservaConsolidadoUsd = fromMinorUnits(
+    Math.max(0, baseMinimaCents - liquidezTotalUsdCents)
   );
 
+  const presupuestosEnriquecidos = enrichBudgetsWithTreasury(presupuestos, movimientos);
+  const totalPorCobrarCents = presupuestosEnriquecidos
+    .filter((p) => ['APROBADO', 'EN_EJECUCION', 'EJECUTADO', 'FACTURADO'].includes(p.estado))
+    .reduce((acc, p) => acc + safeMinorUnitsOrZero(p.saldoPendienteUsd), 0);
+
   return {
-    tasaBcvActual: tasa,
+    tasaBcvActual: tasaBcvValida ? tasaNormalizada : null,
+    tasaBcvValida,
     cuentas: cuentasCalculadas,
     totalesGrupo: {
-      cajaUsd: round2(totalesGrupo.CAJA_USD),
-      cajaBs: round2(totalesGrupo.CAJA_BS_ORIGINAL),
-      cajaBsUsd: round2(totalesGrupo.CAJA_BS_USD),
-      bancosBs: round2(totalesGrupo.BANCO_BS_ORIGINAL),
-      bancosBsUsd: round2(totalesGrupo.BANCO_BS_USD),
-      custodiaUsd: round2(totalesGrupo.CUSTODIA_ACCIONISTA_USD),
-      plataformasUsd: round2(totalesGrupo.PLATAFORMA_DIGITAL_USD)
+      cajaUsd: fromMinorUnits(totalesGrupoCents.CAJA_USD),
+      cajaBs: fromMinorUnits(totalesGrupoCents.CAJA_BS_ORIGINAL),
+      cajaBsUsd: fromMinorUnits(totalesGrupoCents.CAJA_BS_USD),
+      bancosBs: fromMinorUnits(totalesGrupoCents.BANCO_BS_ORIGINAL),
+      bancosBsUsd: fromMinorUnits(totalesGrupoCents.BANCO_BS_USD),
+      custodiaUsd: fromMinorUnits(totalesGrupoCents.CUSTODIA_ACCIONISTA_USD),
+      plataformasUsd: fromMinorUnits(totalesGrupoCents.PLATAFORMA_DIGITAL_USD)
     },
-    liquidezTotalUsd,
+    liquidezTotalUsd: fromMinorUnits(liquidezTotalUsdCents),
     baseMinimaUsd,
-    efectivoLibreUsd,
-    deficitReservaUsd,
-    ingresosOperativosUsd: round2(ingresosOperativosUsd),
-    egresosOperativosUsd: round2(egresosOperativosUsd),
-    utilidadOperativaCajaUsd: round2(ingresosOperativosUsd - egresosOperativosUsd),
-    saldosInicialesUsd: round2(saldosInicialesUsd),
-    totalPorCobrarUsd,
+    efectivoLibreCajaUsd,
+    deficitReservaCajaUsd,
+    liquidezLibreConsolidadaUsd,
+    deficitReservaConsolidadoUsd,
+    efectivoLibreUsd: efectivoLibreCajaUsd,
+    deficitReservaUsd: deficitReservaCajaUsd,
+    ingresosOperativosUsd: fromMinorUnits(ingresosOperativosUsdCents),
+    egresosOperativosUsd: fromMinorUnits(egresosOperativosUsdCents),
+    utilidadOperativaCajaUsd: fromMinorUnits(
+      ingresosOperativosUsdCents - egresosOperativosUsdCents
+    ),
+    saldosInicialesUsd: fromMinorUnits(saldosInicialesUsdCents),
+    diferencialCambiarioRealizadoUsd: fromMinorUnits(diferencialCambiarioRealizadoCents),
+    variacionCambiariaNoRealizadaUsd: tasaBcvValida
+      ? fromMinorUnits(variacionNoRealizadaActivasCents)
+      : null,
+    movimientosCuentaHuerfana,
+    saldoCuentasInactivasUsd: fromMinorUnits(saldoCuentasInactivasUsdCents),
+    alertasIntegridad: Array.from(alertasSet),
+    totalPorCobrarUsd: fromMinorUnits(totalPorCobrarCents),
     presupuestosEnriquecidos
   };
 };
 
 // ============================================================================
-// 4. PRESUPUESTOS MAESTROS UNIFICADOS (M6 + M12 + HISTORICOS + SENIAT)
+// 4. PRESUPUESTOS MAESTROS UNIFICADOS (M6 + M12 + HISTÓRICOS + SENIAT)
 // ============================================================================
 export const normalizeState = (rawState = '') => {
   const s = String(rawState || '').toUpperCase().trim();
@@ -561,16 +1075,23 @@ export const normalizeState = (rawState = '') => {
 
 export const getMasterBudgetsV3 = async () => {
   const mapa = new Map();
+  const legacyIdsVistos = new Set();
+  const codigosVistos = new Set();
 
-  // 1. Fuente primaria: presupuestos_maestro
-  try {
-    const snapM = await getDocs(collection(db, 'presupuestos_maestro'));
-    snapM.forEach((d) => mapa.set(d.id, { id: d.id, ...d.data() }));
-  } catch {
-    // Ignorar
-  }
+  // 1. Fuente primaria: presupuestos_maestro (propaga errores de red/permisos)
+  const snapM = await getDocs(collection(db, 'presupuestos_maestro'));
+  snapM.forEach((d) => {
+    const item = { id: d.id, ...d.data() };
+    mapa.set(d.id, item);
+    if (item.legacySourceId) {
+      legacyIdsVistos.add(String(item.legacySourceId).trim());
+    }
+    if (item.codigo) {
+      codigosVistos.add(String(item.codigo).trim().toUpperCase());
+    }
+  });
 
-  // 2. Sincronizar registros existentes de budgets (Modulo 6) y salesQuotes (Modulo 12) que aun no esten en maestro
+  // 2. Sincronizar registros existentes de budgets (M6) y salesQuotes (M12) en O(n)
   const [snapB, snapS] = await Promise.all([
     getDocs(collection(db, 'budgets')).catch(() => null),
     getDocs(collection(db, 'salesQuotes')).catch(() => null)
@@ -580,34 +1101,41 @@ export const getMasterBudgetsV3 = async () => {
     snapB.forEach((d) => {
       const b = d.data() || {};
       const codigo = String(b.codigoOferta || b.codigo || b.numero || d.id).trim();
-      const yaExiste = Array.from(mapa.values()).some(
-        (x) => x.legacySourceId === d.id || (codigo && x.codigo === codigo)
-      );
-      if (!yaExiste) {
-        const sub = Number(b.subtotalUSD ?? b.subtotal ?? b.totalUSD ?? 0);
-        const iva = Number(b.ivaUSD ?? b.iva ?? 0);
-        const tot = Number(b.totalUSD ?? b.total ?? (sub + iva));
-        mapa.set(`m6-${d.id}`, {
-          id: `m6-${d.id}`,
-          legacySourceId: d.id,
-          origen: 'SERVICIOS_APU',
-          codigo,
-          fechaEmision: b.fechaEmision || b.fecha || hoyISO(),
-          clienteNombre: b.clienteNombre || b.cliente || b.sedeNombre || 'Cliente Sin Nombre',
-          clienteRif: b.clienteRif || b.rif || '',
-          titulo: b.tituloGeneralOferta || b.alcance || b.titulo || 'Propuesta de Servicios / APU',
-          subtotalUsd: round2(sub),
-          ivaUsd: round2(iva),
-          totalUsd: round2(tot),
-          estado: normalizeState(b.estadoComercial || b.estado || 'EMITIDO'),
-          esHistorico: false,
-          sinDesgloseHistorico: false,
-          cobradoPrevioUsd: 0,
-          costoHistoricoEstimadoUsd: 0,
-          facturasSeniat: Array.isArray(b.facturas) ? b.facturas : [],
-          soloLecturaLegacy: true
-        });
+      const codUpper = codigo.toUpperCase();
+      if (legacyIdsVistos.has(d.id) || (codUpper && codigosVistos.has(codUpper))) {
+        return;
       }
+      legacyIdsVistos.add(d.id);
+      if (codUpper) codigosVistos.add(codUpper);
+
+      const subCents = safeMinorUnitsOrZero(b.subtotalUSD ?? b.subtotal ?? b.totalUSD ?? 0);
+      const ivaCents = safeMinorUnitsOrZero(b.ivaUSD ?? b.iva ?? 0);
+      const totRaw = b.totalUSD ?? b.total;
+      const totCents =
+        totRaw !== undefined && totRaw !== null && totRaw !== ''
+          ? safeMinorUnitsOrZero(totRaw)
+          : subCents + ivaCents;
+
+      mapa.set(`m6-${d.id}`, {
+        id: `m6-${d.id}`,
+        legacySourceId: d.id,
+        origen: 'SERVICIOS_APU',
+        codigo,
+        fechaEmision: b.fechaEmision || b.fecha || hoyCaracasISO(),
+        clienteNombre: b.clienteNombre || b.cliente || b.sedeNombre || 'Cliente Sin Nombre',
+        clienteRif: b.clienteRif || b.rif || '',
+        titulo: b.tituloGeneralOferta || b.alcance || b.titulo || 'Propuesta de Servicios / APU',
+        subtotalUsd: fromMinorUnits(subCents),
+        ivaUsd: fromMinorUnits(ivaCents),
+        totalUsd: fromMinorUnits(totCents),
+        estado: normalizeState(b.estadoComercial || b.estado || 'EMITIDO'),
+        esHistorico: false,
+        sinDesgloseHistorico: false,
+        cobradoPrevioUsd: 0,
+        costoHistoricoEstimadoUsd: 0,
+        facturasSeniat: Array.isArray(b.facturas) ? b.facturas : [],
+        soloLecturaLegacy: true
+      });
     });
   }
 
@@ -615,38 +1143,47 @@ export const getMasterBudgetsV3 = async () => {
     snapS.forEach((d) => {
       const q = d.data() || {};
       const codigo = String(q.codigoOferta || d.id).trim();
-      const yaExiste = Array.from(mapa.values()).some(
-        (x) => x.legacySourceId === d.id || (codigo && x.codigo === codigo)
-      );
-      if (!yaExiste) {
-        const sub = Number(q.subtotalUSD ?? 0);
-        const iva = Number(q.ivaUSD ?? 0);
-        const tot = Number(q.totalUSD ?? (sub + iva));
-        const costoEst =
-          q.gananciaNetaEstimadaUSD !== undefined
-            ? Math.max(0, sub - Number(q.gananciaNetaEstimadaUSD || 0))
-            : 0;
-        mapa.set(`m12-${d.id}`, {
-          id: `m12-${d.id}`,
-          legacySourceId: d.id,
-          origen: 'VENTA_EQUIPOS',
-          codigo,
-          fechaEmision: q.fechaEmision || hoyISO(),
-          clienteNombre: q.clienteNombre || q.clinicaEmpresa || 'Cliente Ventas',
-          clienteRif: q.rifCliente || '',
-          titulo: q.tituloGeneralOferta || 'Cotización Venta de Equipos',
-          subtotalUsd: round2(sub),
-          ivaUsd: round2(iva),
-          totalUsd: round2(tot),
-          estado: normalizeState(q.estadoCotizacion || 'EMITIDO'),
-          esHistorico: false,
-          sinDesgloseHistorico: false,
-          cobradoPrevioUsd: 0,
-          costoHistoricoEstimadoUsd: round2(costoEst),
-          facturasSeniat: [],
-          soloLecturaLegacy: true
-        });
+      const codUpper = codigo.toUpperCase();
+      if (legacyIdsVistos.has(d.id) || (codUpper && codigosVistos.has(codUpper))) {
+        return;
       }
+      legacyIdsVistos.add(d.id);
+      if (codUpper) codigosVistos.add(codUpper);
+
+      const subCents = safeMinorUnitsOrZero(q.subtotalUSD ?? 0);
+      const ivaCents = safeMinorUnitsOrZero(q.ivaUSD ?? 0);
+      const totRaw = q.totalUSD;
+      const totCents =
+        totRaw !== undefined && totRaw !== null && totRaw !== ''
+          ? safeMinorUnitsOrZero(totRaw)
+          : subCents + ivaCents;
+      const gananciaEstCents =
+        q.gananciaNetaEstimadaUSD !== undefined
+          ? safeMinorUnitsOrZero(q.gananciaNetaEstimadaUSD)
+          : null;
+      const costoEstCents =
+        gananciaEstCents !== null ? Math.max(0, subCents - gananciaEstCents) : 0;
+
+      mapa.set(`m12-${d.id}`, {
+        id: `m12-${d.id}`,
+        legacySourceId: d.id,
+        origen: 'VENTA_EQUIPOS',
+        codigo,
+        fechaEmision: q.fechaEmision || hoyCaracasISO(),
+        clienteNombre: q.clienteNombre || q.clinicaEmpresa || 'Cliente Ventas',
+        clienteRif: q.rifCliente || '',
+        titulo: q.tituloGeneralOferta || 'Cotización Venta de Equipos',
+        subtotalUsd: fromMinorUnits(subCents),
+        ivaUsd: fromMinorUnits(ivaCents),
+        totalUsd: fromMinorUnits(totCents),
+        estado: normalizeState(q.estadoCotizacion || 'EMITIDO'),
+        esHistorico: false,
+        sinDesgloseHistorico: false,
+        cobradoPrevioUsd: 0,
+        costoHistoricoEstimadoUsd: fromMinorUnits(costoEstCents),
+        facturasSeniat: [],
+        soloLecturaLegacy: true
+      });
     });
   }
 
@@ -658,157 +1195,493 @@ export const getMasterBudgetsV3 = async () => {
 export const saveMasterBudgetV3 = async (budget, usuarioActivo = null) => {
   const codigo = String(budget?.codigo || '').trim().toUpperCase();
   const clienteNombre = String(budget?.clienteNombre || '').trim();
-  if (!codigo) throw new Error('El código o número de presupuesto es obligatorio.');
-  if (!clienteNombre) throw new Error('El nombre del cliente es obligatorio.');
+  if (!codigo) {
+    throw new Error('El código o número de presupuesto es obligatorio.');
+  }
+  if (!clienteNombre) {
+    throw new Error('El nombre del cliente es obligatorio.');
+  }
 
-  const subtotalUsd = round2(budget.subtotalUsd);
-  const aplicaIva = Boolean(budget.aplicaIva);
-  const ivaUsd = aplicaIva ? round2(budget.ivaUsd ?? subtotalUsd * 0.16) : 0;
-  const totalUsd = round2(Number(budget.totalUsd) > 0 ? budget.totalUsd : subtotalUsd + ivaUsd);
+  const esMaestroExistente = Boolean(
+    budget?.id &&
+      !String(budget.id).startsWith('m6-') &&
+      !String(budget.id).startsWith('m12-')
+  );
+  const id = esMaestroExistente ? String(budget.id).trim() : generateEntityId('pres');
 
-  const id =
-    budget.id && !String(budget.id).startsWith('m6-') && !String(budget.id).startsWith('m12-')
-      ? budget.id
-      : `pres-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+  // TODO Sprint 6 (Cloud Functions): reforzar unicidad estricta en servidor
+  const dupSnap = await getDocs(
+    query(collection(db, 'presupuestos_maestro'), where('codigo', '==', codigo))
+  );
+  let codigoDuplicado = false;
+  dupSnap.forEach((d) => {
+    if (d.id === id) return;
+    const est = normalizeState(d.data()?.estado || 'EMITIDO');
+    if (est !== 'ANULADO') {
+      codigoDuplicado = true;
+    }
+  });
+  if (codigoDuplicado) {
+    throw new Error(`Ya existe un presupuesto activo con el código "${codigo}".`);
+  }
 
+  let subtotalCents;
+  let cobradoPrevioCents;
+  let costoEstCents;
+  try {
+    subtotalCents = toMinorUnits(budget?.subtotalUsd ?? 0);
+    cobradoPrevioCents = toMinorUnits(budget?.cobradoPrevioUsd ?? 0);
+    costoEstCents = toMinorUnits(budget?.costoHistoricoEstimadoUsd ?? 0);
+  } catch {
+    throw new Error('Los montos del presupuesto deben ser valores numéricos válidos.');
+  }
+
+  if (subtotalCents < 0 || cobradoPrevioCents < 0 || costoEstCents < 0) {
+    throw new Error('Los montos del presupuesto no pueden ser negativos.');
+  }
+
+  const aplicaIva =
+    budget?.aplicaIva !== undefined
+      ? Boolean(budget.aplicaIva)
+      : Number(budget?.ivaUsd || 0) > 0;
+
+  const defaultIvaUsd = fromMinorUnits(calcPctOfCents(subtotalCents, 16));
+  const ivaUsd = aplicaIva ? parseOptionalMoney(budget?.ivaUsd, defaultIvaUsd) : 0;
+  const ivaCents = toMinorUnits(ivaUsd);
+  if (ivaCents < 0) {
+    throw new Error('El monto de IVA no puede ser negativo.');
+  }
+
+  const subtotalUsd = fromMinorUnits(subtotalCents);
+  const totalUsd = fromMinorUnits(subtotalCents + ivaCents);
+
+  const fechaEmision = budget?.fechaEmision
+    ? String(budget.fechaEmision).trim()
+    : hoyCaracasISO();
+  if (!isValidCalendarDateISO(fechaEmision)) {
+    throw new Error(`Fecha de emisión inválida: "${fechaEmision}". Use YYYY-MM-DD.`);
+  }
+
+  const ahora = new Date().toISOString();
   const payload = {
     id,
-    legacySourceId: budget.legacySourceId || '',
-    origen: budget.origen || (budget.esHistorico ? 'HISTORICO' : 'SERVICIOS_APU'),
+    legacySourceId: budget?.legacySourceId ? String(budget.legacySourceId).trim() : '',
+    origen: budget?.origen || (budget?.esHistorico ? 'HISTORICO' : 'SERVICIOS_APU'),
     codigo,
-    fechaEmision: budget.fechaEmision || hoyISO(),
+    fechaEmision,
     clienteNombre,
-    clienteRif: String(budget.clienteRif || '').trim().toUpperCase(),
-    titulo: String(budget.titulo || 'Presupuesto de Ingeniería / Suministro').trim(),
+    clienteRif: String(budget?.clienteRif || '').trim().toUpperCase(),
+    titulo: String(budget?.titulo || 'Presupuesto de Ingeniería / Suministro').trim(),
     subtotalUsd,
     aplicaIva,
     ivaUsd,
     totalUsd,
-    estado: normalizeState(budget.estado || 'EMITIDO'),
-    esHistorico: Boolean(budget.esHistorico),
-    sinDesgloseHistorico: Boolean(budget.sinDesgloseHistorico),
-    cobradoPrevioUsd: round2(budget.cobradoPrevioUsd || 0),
-    costoHistoricoEstimadoUsd: round2(budget.costoHistoricoEstimadoUsd || 0),
-    observaciones: String(budget.observaciones || '').trim(),
-    facturasSeniat: Array.isArray(budget.facturasSeniat) ? budget.facturasSeniat : [],
-    usuarioEmail: usuarioActivo?.email || budget.usuarioEmail || '',
-    updatedAt: new Date().toISOString(),
-    createdAt: budget.createdAt || new Date().toISOString()
+    estado: normalizeState(budget?.estado || 'EMITIDO'),
+    esHistorico: Boolean(budget?.esHistorico),
+    sinDesgloseHistorico: Boolean(budget?.sinDesgloseHistorico),
+    cobradoPrevioUsd: fromMinorUnits(cobradoPrevioCents),
+    costoHistoricoEstimadoUsd: fromMinorUnits(costoEstCents),
+    observaciones: String(budget?.observaciones || '').trim(),
+    facturasSeniat: Array.isArray(budget?.facturasSeniat) ? budget.facturasSeniat : [],
+    usuarioUid: usuarioActivo?.uid || budget?.usuarioUid || '',
+    usuarioEmail: usuarioActivo?.email || budget?.usuarioEmail || '',
+    updatedAt: ahora,
+    updatedAtServer: serverTimestamp(),
+    createdAt: budget?.createdAt || ahora
   };
+
+  if (!esMaestroExistente) {
+    payload.createdAtServer = serverTimestamp();
+  }
 
   await setDoc(doc(db, 'presupuestos_maestro', id), payload, { merge: true });
   return payload;
 };
 
 export const addSeniatInvoiceToBudgetV3 = async (budget, invoiceData, usuarioActivo = null) => {
-  if (!budget) throw new Error('Selecciona un presupuesto válido.');
-  const numFactura = String(invoiceData?.numeroFactura || '').trim();
-  if (!numFactura) throw new Error('El N° de Factura SENIAT es obligatorio.');
-
-  // Si el presupuesto viene de legacy (m6-/m12-), primero lo promovemos a presupuestos_maestro
-  let targetBudget = budget;
-  if (budget.soloLecturaLegacy) {
-    targetBudget = await saveMasterBudgetV3({ ...budget, soloLecturaLegacy: false }, usuarioActivo);
+  if (!budget) {
+    throw new Error('Selecciona un presupuesto válido.');
   }
 
-  const baseUsd = round2(invoiceData.baseImponibleUsd);
-  const ivaUsd = round2(invoiceData.ivaUsd ?? baseUsd * 0.16);
-  const retencionIvaPct = Number(invoiceData.retencionIvaPct || 0);
-  const retencionIvaUsd = round2(ivaUsd * (retencionIvaPct / 100));
-  const retencionIslrPct = Number(invoiceData.retencionIslrPct || 0);
-  const retencionIslrUsd = round2(baseUsd * (retencionIslrPct / 100));
-  const igtfUsd = round2(invoiceData.igtfUsd || 0);
-  const totalFacturadoUsd = round2(baseUsd + ivaUsd + igtfUsd);
-  const netoACobrarUsd = round2(totalFacturadoUsd - retencionIvaUsd - retencionIslrUsd);
-  const tasaBcv = Number(invoiceData.tasaBcv) > 0 ? Number(invoiceData.tasaBcv) : 45.5;
+  const numFactura = String(invoiceData?.numeroFactura || '').trim().toUpperCase();
+  if (!numFactura) {
+    throw new Error('El N° de Factura / Documento SENIAT es obligatorio.');
+  }
 
-  const nuevaFactura = {
-    id: `fac-${Date.now()}`,
-    presupuestoId: targetBudget.id,
-    presupuestoCodigo: targetBudget.codigo,
-    clienteNombre: targetBudget.clienteNombre,
-    clienteRif: targetBudget.clienteRif || '',
-    fechaEmision: invoiceData.fechaEmision || hoyISO(),
-    numeroFactura: numFactura,
-    numeroControl: String(invoiceData.numeroControl || '').trim(),
-    tasaBcv,
-    baseImponibleUsd: baseUsd,
-    ivaUsd,
-    retencionIvaPct,
-    retencionIvaUsd,
-    retencionIslrPct,
-    retencionIslrUsd,
-    igtfUsd,
-    totalFacturadoUsd,
-    netoACobrarUsd,
-    totalFacturadoBs: round2(totalFacturadoUsd * tasaBcv),
-    observaciones: String(invoiceData.observaciones || '').trim(),
-    registradoPor: usuarioActivo?.email || '',
-    createdAt: new Date().toISOString()
-  };
+  const numControl = String(invoiceData?.numeroControl || '').trim().toUpperCase();
+  if (!numControl) {
+    throw new Error('El N° de Control SENIAT es obligatorio.');
+  }
 
-  await setDoc(doc(db, 'facturas_seniat', nuevaFactura.id), nuevaFactura);
+  const estadoPrevio = normalizeState(budget.estado || 'EMITIDO');
+  if (estadoPrevio === 'RECHAZADO' || estadoPrevio === 'ANULADO') {
+    throw new Error(
+      `No se puede asociar facturación SENIAT a un presupuesto en estado ${estadoPrevio}.`
+    );
+  }
 
-  const facturasPrevias = Array.isArray(targetBudget.facturasSeniat) ? targetBudget.facturasSeniat : [];
-  const estadoNuevo = targetBudget.estado === 'COBRADO_TOTAL' ? 'COBRADO_TOTAL' : 'FACTURADO';
-  await setDoc(
-    doc(db, 'presupuestos_maestro', targetBudget.id),
-    {
-      facturasSeniat: [nuevaFactura, ...facturasPrevias],
-      estado: estadoNuevo,
-      updatedAt: new Date().toISOString()
-    },
-    { merge: true }
-  );
+  const tipoDocumento = invoiceData?.tipoDocumento
+    ? String(invoiceData.tipoDocumento).trim().toUpperCase()
+    : 'FACTURA';
+  if (!VALID_SENIAT_DOC_TYPES.includes(tipoDocumento)) {
+    throw new Error(
+      `Tipo de documento fiscal inválido: "${tipoDocumento}". Use FACTURA, NOTA_CREDITO o NOTA_DEBITO.`
+    );
+  }
 
-  return nuevaFactura;
+  if (
+    invoiceData?.tasaBcv === null ||
+    invoiceData?.tasaBcv === undefined ||
+    (typeof invoiceData?.tasaBcv === 'string' && invoiceData.tasaBcv.trim() === '')
+  ) {
+    throw new Error('La tasa BCV del documento fiscal es obligatoria.');
+  }
+
+  let rate4d;
+  try {
+    rate4d = toRate4d(invoiceData.tasaBcv);
+  } catch {
+    throw new Error('La tasa BCV del documento fiscal debe ser un número válido mayor a cero.');
+  }
+  const tasaBcv = Number(invoiceData.tasaBcv);
+
+  const fechaEmision = invoiceData?.fechaEmision
+    ? String(invoiceData.fechaEmision).trim()
+    : hoyCaracasISO();
+  if (!isValidCalendarDateISO(fechaEmision)) {
+    throw new Error(`Fecha de emisión fiscal inválida: "${fechaEmision}". Use YYYY-MM-DD.`);
+  }
+
+  const montoExentoUsd = parseOptionalMoney(invoiceData?.montoExentoUsd, 0);
+  const exentoCents = toMinorUnits(montoExentoUsd);
+  if (exentoCents < 0) {
+    throw new Error('El monto exento no puede ser negativo.');
+  }
+
+  const baseImponibleUsd = parseOptionalMoney(invoiceData?.baseImponibleUsd, 0);
+  const baseCents = toMinorUnits(baseImponibleUsd);
+  if (baseCents < 0) {
+    throw new Error('La base imponible no puede ser negativa.');
+  }
+
+  if (exentoCents + baseCents <= 0) {
+    throw new Error('La suma de Base Imponible y Monto Exento debe ser mayor a cero.');
+  }
+
+  const defaultIvaUsd = fromMinorUnits(calcPctOfCents(baseCents, 16));
+  const ivaUsd = parseOptionalMoney(invoiceData?.ivaUsd, defaultIvaUsd);
+  const ivaCents = toMinorUnits(ivaUsd);
+  if (ivaCents < 0) {
+    throw new Error('El monto de IVA no puede ser negativo.');
+  }
+
+  const rawRetIva = invoiceData?.retencionIvaPct;
+  const retencionIvaPct =
+    rawRetIva === undefined || rawRetIva === null || String(rawRetIva).trim() === ''
+      ? 0
+      : Number(rawRetIva);
+  if (!Number.isFinite(retencionIvaPct) || retencionIvaPct < 0 || retencionIvaPct > 100) {
+    throw new Error('El porcentaje de retención de IVA debe estar entre 0% y 100%.');
+  }
+  const retIvaCents = calcPctOfCents(ivaCents, retencionIvaPct);
+
+  const rawRetIslr = invoiceData?.retencionIslrPct;
+  const retencionIslrPct =
+    rawRetIslr === undefined || rawRetIslr === null || String(rawRetIslr).trim() === ''
+      ? 0
+      : Number(rawRetIslr);
+  if (!Number.isFinite(retencionIslrPct) || retencionIslrPct < 0 || retencionIslrPct > 100) {
+    throw new Error('El porcentaje de retención de ISLR debe estar entre 0% y 100%.');
+  }
+
+  const sustraendoIslrUsd = parseOptionalMoney(invoiceData?.sustraendoIslrUsd, 0);
+  const sustraendoCents = toMinorUnits(sustraendoIslrUsd);
+  if (sustraendoCents < 0) {
+    throw new Error('El sustraendo de ISLR no puede ser negativo.');
+  }
+  const retIslrBrutaCents = calcPctOfCents(baseCents, retencionIslrPct);
+  const retIslrCents =
+    retencionIslrPct > 0 ? Math.max(0, retIslrBrutaCents - sustraendoCents) : 0;
+
+  const baseIgtfUsd = parseOptionalMoney(invoiceData?.baseIgtfUsd, 0);
+  const baseIgtfCents = toMinorUnits(baseIgtfUsd);
+  if (baseIgtfCents < 0) {
+    throw new Error('La base IGTF no puede ser negativa.');
+  }
+  const defaultIgtfUsd = fromMinorUnits(calcPctOfCents(baseIgtfCents, 3));
+  const igtfUsd = parseOptionalMoney(invoiceData?.igtfUsd, defaultIgtfUsd);
+  const igtfCents = toMinorUnits(igtfUsd);
+  if (igtfCents < 0) {
+    throw new Error('El monto de IGTF no puede ser negativo.');
+  }
+
+  const totalFacturadoCents = exentoCents + baseCents + ivaCents + igtfCents;
+  const netoACobrarCents = totalFacturadoCents - retIvaCents - retIslrCents;
+  const totalFacturadoBsCents = toVesCents(totalFacturadoCents, rate4d);
+
+  // TODO Sprint 6 (Cloud Functions): reforzar unicidad estricta en servidor
+  const [dupFacturaSnap, dupControlSnap] = await Promise.all([
+    getDocs(query(collection(db, 'facturas_seniat'), where('numeroFactura', '==', numFactura))),
+    getDocs(query(collection(db, 'facturas_seniat'), where('numeroControl', '==', numControl)))
+  ]);
+
+  let numDuplicado = false;
+  dupFacturaSnap.forEach((d) => {
+    const data = d.data() || {};
+    if (data.anulada === true) return;
+    const docTipo = String(data.tipoDocumento || 'FACTURA').toUpperCase();
+    if (docTipo === tipoDocumento) {
+      numDuplicado = true;
+    }
+  });
+  if (numDuplicado) {
+    throw new Error(
+      `Ya existe un documento ${tipoDocumento} registrado con el número "${numFactura}".`
+    );
+  }
+
+  let controlDuplicado = false;
+  dupControlSnap.forEach((d) => {
+    const data = d.data() || {};
+    if (data.anulada === true) return;
+    controlDuplicado = true;
+  });
+  if (controlDuplicado) {
+    throw new Error(
+      `Ya existe un documento fiscal registrado con el N° de Control "${numControl}".`
+    );
+  }
+
+  let targetBudget = budget;
+  if (budget.soloLecturaLegacy) {
+    targetBudget = await saveMasterBudgetV3(
+      { ...budget, soloLecturaLegacy: false },
+      usuarioActivo
+    );
+  }
+
+  const facId = generateEntityId('fac');
+  const ahora = new Date().toISOString();
+
+  return runTransaction(db, async (tx) => {
+    const presRef = doc(db, 'presupuestos_maestro', targetBudget.id);
+    const facRef = doc(db, 'facturas_seniat', facId);
+
+    const presSnap = await tx.get(presRef);
+    const presActual = presSnap.exists() ? presSnap.data() || {} : targetBudget;
+    const estadoActual = normalizeState(presActual.estado || targetBudget.estado || 'EMITIDO');
+    if (estadoActual === 'RECHAZADO' || estadoActual === 'ANULADO') {
+      throw new Error(
+        `No se puede emitir facturación SENIAT sobre un presupuesto en estado ${estadoActual}.`
+      );
+    }
+
+    const facturasPrevias = Array.isArray(presActual.facturasSeniat)
+      ? presActual.facturasSeniat
+      : Array.isArray(targetBudget.facturasSeniat)
+      ? targetBudget.facturasSeniat
+      : [];
+
+    // Copia limpia SIN serverTimestamp() para almacenar dentro del array en Firestore
+    const facturaSinSentinel = {
+      id: facId,
+      tipoDocumento,
+      presupuestoId: targetBudget.id,
+      presupuestoCodigo: presActual.codigo || targetBudget.codigo,
+      clienteNombre: presActual.clienteNombre || targetBudget.clienteNombre,
+      clienteRif: presActual.clienteRif || targetBudget.clienteRif || '',
+      fechaEmision,
+      numeroFactura: numFactura,
+      numeroControl: numControl,
+      facturaAfectada: String(invoiceData?.facturaAfectada || '').trim().toUpperCase(),
+      tasaBcv,
+      montoExentoUsd: fromMinorUnits(exentoCents),
+      baseImponibleUsd: fromMinorUnits(baseCents),
+      ivaUsd: fromMinorUnits(ivaCents),
+      retencionIvaPct,
+      retencionIvaUsd: fromMinorUnits(retIvaCents),
+      comprobanteRetIva: String(invoiceData?.comprobanteRetIva || '').trim(),
+      fechaRetIva: String(invoiceData?.fechaRetIva || '').trim(),
+      retencionIslrPct,
+      sustraendoIslrUsd: fromMinorUnits(sustraendoCents),
+      retencionIslrUsd: fromMinorUnits(retIslrCents),
+      comprobanteRetIslr: String(invoiceData?.comprobanteRetIslr || '').trim(),
+      fechaRetIslr: String(invoiceData?.fechaRetIslr || '').trim(),
+      baseIgtfUsd: fromMinorUnits(baseIgtfCents),
+      igtfUsd: fromMinorUnits(igtfCents),
+      totalFacturadoUsd: fromMinorUnits(totalFacturadoCents),
+      netoACobrarUsd: fromMinorUnits(netoACobrarCents),
+      totalFacturadoBs: fromMinorUnits(totalFacturadoBsCents),
+      observaciones: String(invoiceData?.observaciones || '').trim(),
+      registradoPorUid: usuarioActivo?.uid || '',
+      registradoPor: usuarioActivo?.email || '',
+      createdAt: ahora
+    };
+
+    const facturaColeccion = {
+      ...facturaSinSentinel,
+      createdAtServer: serverTimestamp()
+    };
+
+    const estadoNuevo =
+      tipoDocumento === 'NOTA_CREDITO'
+        ? estadoActual
+        : estadoActual === 'COBRADO_TOTAL'
+        ? 'COBRADO_TOTAL'
+        : 'FACTURADO';
+
+    tx.set(facRef, facturaColeccion);
+    tx.set(
+      presRef,
+      {
+        ...(presSnap.exists() ? {} : targetBudget),
+        facturasSeniat: [facturaSinSentinel, ...facturasPrevias],
+        estado: estadoNuevo,
+        updatedAt: ahora,
+        updatedAtServer: serverTimestamp()
+      },
+      { merge: true }
+    );
+
+    return facturaSinSentinel;
+  });
 };
 
 export const enrichBudgetsWithTreasury = (presupuestos = [], movimientos = []) => {
   const movsActivos = (movimientos || []).filter((m) => m && !m.anulado && m.presupuestoId);
 
   return (presupuestos || []).map((p) => {
+    const candidateIds = new Set();
+    if (p.id) {
+      const idStr = String(p.id);
+      candidateIds.add(idStr);
+      if (idStr.startsWith('m6-')) candidateIds.add(idStr.slice(3));
+      if (idStr.startsWith('m12-')) candidateIds.add(idStr.slice(4));
+    }
+    if (p.legacySourceId) {
+      const leg = String(p.legacySourceId);
+      candidateIds.add(leg);
+      candidateIds.add(`m6-${leg}`);
+      candidateIds.add(`m12-${leg}`);
+    }
+
     const abonos = movsActivos.filter(
-      (m) => m.tipo === 'INGRESO' && (m.presupuestoId === p.id || (p.legacySourceId && m.presupuestoId === p.legacySourceId))
+      (m) => m.tipo === 'INGRESO' && candidateIds.has(String(m.presupuestoId))
     );
     const egresos = movsActivos.filter(
-      (m) => m.tipo === 'EGRESO' && (m.presupuestoId === p.id || (p.legacySourceId && m.presupuestoId === p.legacySourceId))
+      (m) => m.tipo === 'EGRESO' && candidateIds.has(String(m.presupuestoId))
     );
 
-    const cobradoTesoreriaUsd = round2(abonos.reduce((acc, m) => acc + (Number(m.equivalenteUsd) || 0), 0));
-    const cobradoPrevioUsd = round2(p.cobradoPrevioUsd || 0);
-    const cobradoTotalUsd = round2(cobradoPrevioUsd + cobradoTesoreriaUsd);
-    const totalUsd = round2(p.totalUsd || 0);
-    const saldoPendienteUsd = round2(Math.max(0, totalUsd - cobradoTotalUsd));
-
-    const egresosTesoreriaUsd = round2(egresos.reduce((acc, m) => acc + (Number(m.equivalenteUsd) || 0), 0));
-    const costoEstimadoBaseUsd = round2(p.costoHistoricoEstimadoUsd || 0);
-    const costoTotalImputadoUsd = round2(costoEstimadoBaseUsd + egresosTesoreriaUsd);
-
-    const baseIngresoUtilidad = cobradoTotalUsd > 0 ? cobradoTotalUsd : totalUsd;
-    const utilidadNetaUsd = p.sinDesgloseHistorico ? null : round2(baseIngresoUtilidad - costoTotalImputadoUsd);
-    const margenRealPct =
-      p.sinDesgloseHistorico || baseIngresoUtilidad <= 0
-        ? null
-        : round2((utilidadNetaUsd / baseIngresoUtilidad) * 100);
-
-    const totalFacturadoSeniatUsd = round2(
-      (p.facturasSeniat || []).reduce((acc, f) => acc + (Number(f.totalFacturadoUsd) || 0), 0)
+    const cobradoTesoreriaCents = abonos.reduce(
+      (acc, m) => acc + safeMinorUnitsOrZero(m.equivalenteUsd),
+      0
     );
+    const cobradoPrevioCents = safeMinorUnitsOrZero(p.cobradoPrevioUsd);
+    const cobradoTotalCents = cobradoPrevioCents + cobradoTesoreriaCents;
+    const totalCents = safeMinorUnitsOrZero(p.totalUsd);
+
+    // Facturación SENIAT con signo contable (NOTA_CREDITO = -1)
+    let totalFacturadoSeniatCents = 0;
+    let totalNotasCreditoCents = 0;
+    let totalRetencionesIvaCents = 0;
+    let totalRetencionesIslrCents = 0;
+
+    for (const f of p.facturasSeniat || []) {
+      if (!f || f.anulada) continue;
+      const esNotaCredito = String(f.tipoDocumento || 'FACTURA').toUpperCase() === 'NOTA_CREDITO';
+      const signo = esNotaCredito ? -1 : 1;
+      const montoFacCents = safeMinorUnitsOrZero(f.totalFacturadoUsd);
+
+      totalFacturadoSeniatCents += signo * montoFacCents;
+      if (esNotaCredito) {
+        totalNotasCreditoCents += montoFacCents;
+      }
+      totalRetencionesIvaCents += signo * safeMinorUnitsOrZero(f.retencionIvaUsd);
+      totalRetencionesIslrCents += signo * safeMinorUnitsOrZero(f.retencionIslrUsd);
+    }
+
+    const totalRetencionesCents = totalRetencionesIvaCents + totalRetencionesIslrCents;
+    const retencionesAplicablesCents = Math.max(0, totalRetencionesCents);
+    const totalExigibleCents = Math.max(0, totalCents - totalNotasCreditoCents);
+    const aplicadoTotalCents = cobradoTotalCents + retencionesAplicablesCents;
+
+    const saldoPendienteCents = Math.max(0, totalExigibleCents - aplicadoTotalCents);
+    const sobrepagoCents = Math.max(0, aplicadoTotalCents - totalExigibleCents);
+
+    // Costos imputados sin doble conteo en VENTA_EQUIPOS (M12)
+    const egresosTesoreriaCents = egresos.reduce(
+      (acc, m) => acc + safeMinorUnitsOrZero(m.equivalenteUsd),
+      0
+    );
+    const costoEstimadoBaseCents = safeMinorUnitsOrZero(p.costoHistoricoEstimadoUsd);
+
+    let costoTotalImputadoCents = 0;
+    let origenCosto = 'SIN_COSTOS';
+
+    if (p.esHistorico) {
+      costoTotalImputadoCents = costoEstimadoBaseCents + egresosTesoreriaCents;
+      origenCosto =
+        p.sinDesgloseHistorico && costoTotalImputadoCents === 0 ? 'SIN_COSTOS' : 'HISTORICO';
+    } else if (egresosTesoreriaCents > 0) {
+      costoTotalImputadoCents = egresosTesoreriaCents;
+      origenCosto = 'REAL';
+    } else if (costoEstimadoBaseCents > 0) {
+      costoTotalImputadoCents = costoEstimadoBaseCents;
+      origenCosto = 'ESTIMADO';
+    }
+
+    // Rentabilidad real sobre base sin IVA 16% (sin colapsar ante anticipos parciales)
+    const subtotalCents = safeMinorUnitsOrZero(p.subtotalUsd);
+    const ivaCents = safeMinorUnitsOrZero(p.ivaUsd);
+    const baseIngresoSinIvaCents =
+      subtotalCents > 0 ? subtotalCents : Math.max(0, totalCents - Math.max(0, ivaCents));
+
+    const sinDesglose = Boolean(p.sinDesgloseHistorico && costoTotalImputadoCents === 0);
+    const utilidadNetaCents = baseIngresoSinIvaCents - costoTotalImputadoCents;
+    const utilidadNetaUsd = sinDesglose ? null : fromMinorUnits(utilidadNetaCents);
+
+    let margenRealPct = null;
+    if (!sinDesglose && baseIngresoSinIvaCents > 0) {
+      const negMargen = utilidadNetaCents < 0;
+      const absUtil = BigInt(Math.abs(utilidadNetaCents));
+      const divBase = BigInt(baseIngresoSinIvaCents);
+      const pctScaledCents = (absUtil * 10_000n + divBase / 2n) / divBase;
+      const signedPctCents = negMargen ? -Number(pctScaledCents) : Number(pctScaledCents);
+      margenRealPct = fromMinorUnits(signedPctCents);
+    }
+
+    const flujoCajaProyectoUsd = fromMinorUnits(cobradoTotalCents - costoTotalImputadoCents);
+
+    let avanceCobroPct = 0;
+    if (totalExigibleCents > 0 && aplicadoTotalCents > 0) {
+      const pctCobroCents =
+        (BigInt(aplicadoTotalCents) * 10_000n + BigInt(totalExigibleCents) / 2n) /
+        BigInt(totalExigibleCents);
+      avanceCobroPct = Math.min(100, fromMinorUnits(Number(pctCobroCents)));
+    }
 
     return {
       ...p,
       abonosVinculados: abonos,
       egresosVinculados: egresos,
-      cobradoTesoreriaUsd,
-      cobradoTotalUsd,
-      saldoPendienteUsd,
-      egresosTesoreriaUsd,
-      costoTotalImputadoUsd,
+      cobradoTesoreriaUsd: fromMinorUnits(cobradoTesoreriaCents),
+      cobradoTotalUsd: fromMinorUnits(cobradoTotalCents),
+      totalNotasCreditoUsd: fromMinorUnits(totalNotasCreditoCents),
+      totalRetencionesIvaUsd: fromMinorUnits(totalRetencionesIvaCents),
+      totalRetencionesIslrUsd: fromMinorUnits(totalRetencionesIslrCents),
+      totalRetencionesUsd: fromMinorUnits(totalRetencionesCents),
+      saldoPendienteUsd: fromMinorUnits(saldoPendienteCents),
+      sobrepagoUsd: fromMinorUnits(sobrepagoCents),
+      egresosTesoreriaUsd: fromMinorUnits(egresosTesoreriaCents),
+      costoEstimadoBaseUsd: fromMinorUnits(costoEstimadoBaseCents),
+      costoTotalImputadoUsd: fromMinorUnits(costoTotalImputadoCents),
+      origenCosto,
+      baseIngresoSinIvaUsd: fromMinorUnits(baseIngresoSinIvaCents),
       utilidadNetaUsd,
       margenRealPct,
-      totalFacturadoSeniatUsd,
-      avanceCobroPct: totalUsd > 0 ? Math.min(100, round2((cobradoTotalUsd / totalUsd) * 100)) : 0
+      flujoCajaProyectoUsd,
+      totalFacturadoSeniatUsd: fromMinorUnits(totalFacturadoSeniatCents),
+      avanceCobroPct
     };
   });
 };

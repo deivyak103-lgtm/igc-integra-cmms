@@ -1,80 +1,85 @@
-﻿import React, { useState } from 'react';
-import { Wallet, LayoutDashboard } from 'lucide-react';
+import React, { Suspense, useCallback, useEffect } from 'react';
+import { LayoutDashboard, Wallet } from 'lucide-react';
 import TreasuryV3Panel from '../../components/TreasuryV3Panel';
-import ExecutiveDashboard from './ExecutiveDashboard';
+import { useUrlState } from '../../shared/hooks/useUrlState';
+import { Skeleton, Tabs, TabsList, TabsTrigger } from '../../shared/ui';
+
+const ExecutiveDashboard = React.lazy(() => import('./ExecutiveDashboard'));
 
 export default function DashboardV3Container(props) {
-  const [vista, setVista] = useState('TESORERIA_V3');
+  const esContadoraSeniat = props.usuarioActivo?.rol === 'CONTADORA_SENIAT';
+
+  const sanitizeDashboardTab = useCallback(
+    (raw) => {
+      if (esContadoraSeniat) return 'tesoreria';
+      return raw === 'operativo' ? 'operativo' : 'tesoreria';
+    },
+    [esContadoraSeniat]
+  );
+
+  const [activeTab, setActiveTab] = useUrlState('dtab', 'tesoreria', {
+    sanitize: sanitizeDashboardTab
+  });
+
+  useEffect(() => {
+    if (esContadoraSeniat && activeTab !== 'tesoreria') {
+      setActiveTab('tesoreria');
+    }
+  }, [esContadoraSeniat, activeTab, setActiveTab]);
+
+  const currentTab = esContadoraSeniat ? 'tesoreria' : activeTab;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-      <div
-        className="no-print"
-        style={{
-          display: 'flex',
-          gap: '8px',
-          backgroundColor: '#ffffff',
-          padding: '8px 12px',
-          borderRadius: '12px',
-          border: '1px solid #cbd5e1',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between'
-        }}
+    <div className="flex flex-col gap-4">
+      <Tabs
+        value={currentTab}
+        onValueChange={(next) =>
+          setActiveTab(next === 'operativo' ? 'operativo' : 'tesoreria')
+        }
       >
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            onClick={() => setVista('TESORERIA_V3')}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: 'none',
-              backgroundColor: vista === 'TESORERIA_V3' ? '#0f172a' : '#f1f5f9',
-              color: vista === 'TESORERIA_V3' ? '#ffffff' : '#334155',
-              fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            <Wallet size={15} color={vista === 'TESORERIA_V3' ? '#38bdf8' : '#64748b'} />
-            Tesorería Multi-Caja v3 (USD / Bs / Bancos)
-          </button>
+        <div className="no-print flex items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-4">
+          <TabsList className="w-auto border-b-0">
+            <TabsTrigger
+              value="tesoreria"
+              icon={<Wallet className="h-3.5 w-3.5" />}
+            >
+              Tesorería Multi-Caja
+            </TabsTrigger>
 
-          <button
-            type="button"
-            onClick={() => setVista('CMMS_LEGACY')}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: 'none',
-              backgroundColor: vista === 'CMMS_LEGACY' ? '#0f172a' : '#f1f5f9',
-              color: vista === 'CMMS_LEGACY' ? '#ffffff' : '#334155',
-              fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            <LayoutDashboard size={15} color={vista === 'CMMS_LEGACY' ? '#38bdf8' : '#64748b'} />
-            KPIs Operativos CMMS (OTs, Activos y Kardex)
-          </button>
+            {!esContadoraSeniat && (
+              <TabsTrigger
+                value="operativo"
+                icon={<LayoutDashboard className="h-3.5 w-3.5" />}
+              >
+                Indicadores CMMS
+              </TabsTrigger>
+            )}
+          </TabsList>
+
+          <span className="hidden sm:inline-block text-[11px] font-medium text-slate-400 whitespace-nowrap">
+            Consolidado financiero y operativo v3.0
+          </span>
         </div>
+      </Tabs>
 
-        <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '700' }}>
-          IGC INTEGRA • Modo Contable v3 Activo
-        </span>
-      </div>
-
-      {vista === 'TESORERIA_V3' ? (
+      {currentTab === 'tesoreria' ? (
         <TreasuryV3Panel {...props} />
       ) : (
-        <ExecutiveDashboard {...props} />
+        <Suspense
+          fallback={
+            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+              <Skeleton className="h-6 w-56" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+              </div>
+            </div>
+          }
+        >
+          <ExecutiveDashboard {...props} />
+        </Suspense>
       )}
     </div>
   );

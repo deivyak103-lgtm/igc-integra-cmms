@@ -1,81 +1,94 @@
-﻿import React, { useState } from 'react';
-import { TrendingUp, Calculator, Receipt, FileText } from 'lucide-react';
+import React, { Suspense, useCallback } from 'react';
+import { Calculator, FileText, Receipt, TrendingUp } from 'lucide-react';
 import MasterBudgetsV3Panel from '../../components/MasterBudgetsV3Panel';
-import BudgetsPortal from './BudgetsPortal';
+import { useUrlState } from '../../shared/hooks/useUrlState';
+import { Skeleton, Tabs, TabsList, TabsTrigger } from '../../shared/ui';
+
+const BudgetsPortal = React.lazy(() => import('./BudgetsPortal'));
 
 export default function BudgetsV3Container(props) {
-  const esFiscal = props.modoModulo === 'FISCAL' || props.initialTab === 'fiscal';
-  const [vista, setVista] = useState('MAESTRO_V3');
+  const esFiscal =
+    props.modoModulo === 'FISCAL' || props.initialTab === 'fiscal';
+
+  const sanitizeTab = useCallback(
+    (raw) => (raw === 'apu' ? 'apu' : 'cartera'),
+    []
+  );
+
+  const [activeTab, setActiveTab] = useUrlState('btab', 'cartera', {
+    sanitize: sanitizeTab
+  });
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-      <div
-        className="no-print"
-        style={{
-          display: 'flex',
-          gap: '8px',
-          backgroundColor: '#ffffff',
-          padding: '8px 12px',
-          borderRadius: '12px',
-          border: '1px solid #cbd5e1',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between'
-        }}
+    <div className="flex flex-col gap-4">
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) =>
+          setActiveTab(next === 'apu' ? 'apu' : 'cartera')
+        }
       >
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            onClick={() => setVista('MAESTRO_V3')}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: 'none',
-              backgroundColor: vista === 'MAESTRO_V3' ? '#0f172a' : '#f1f5f9',
-              color: vista === 'MAESTRO_V3' ? '#ffffff' : '#334155',
-              fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            {esFiscal ? <Receipt size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} /> : <TrendingUp size={15} color={vista === 'MAESTRO_V3' ? '#38bdf8' : '#64748b'} />}
-            {esFiscal
-              ? 'Centro Maestro Fiscal SENIAT y Cobros v3'
-              : 'Cartera Maestra Unificada (M6 + M12 + Históricos)'}
-          </button>
+        <div className="no-print flex items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-4">
+          <TabsList className="w-auto border-b-0">
+            <TabsTrigger
+              value="cartera"
+              icon={
+                esFiscal ? (
+                  <Receipt className="h-3.5 w-3.5" />
+                ) : (
+                  <TrendingUp className="h-3.5 w-3.5" />
+                )
+              }
+            >
+              {esFiscal
+                ? 'Control Fiscal SENIAT'
+                : 'Cartera Maestra 360°'}
+            </TabsTrigger>
 
-          <button
-            type="button"
-            onClick={() => setVista('EDITOR_LEGACY')}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              border: 'none',
-              backgroundColor: vista === 'EDITOR_LEGACY' ? '#0f172a' : '#f1f5f9',
-              color: vista === 'EDITOR_LEGACY' ? '#ffffff' : '#334155',
-              fontSize: '12px',
-              fontWeight: '800',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            {esFiscal ? <FileText size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} /> : <Calculator size={15} color={vista === 'EDITOR_LEGACY' ? '#38bdf8' : '#64748b'} />}
+            <TabsTrigger
+              value="apu"
+              icon={
+                esFiscal ? (
+                  <FileText className="h-3.5 w-3.5" />
+                ) : (
+                  <Calculator className="h-3.5 w-3.5" />
+                )
+              }
+            >
+              {esFiscal
+                ? 'Archivo Documental y Compras'
+                : 'Constructor APU e Informes'}
+            </TabsTrigger>
+          </TabsList>
+
+          <span className="hidden sm:inline-block text-[11px] font-medium text-slate-400 whitespace-nowrap">
             {esFiscal
-              ? 'Libro de Gastos y Compras / Portal Fiscal Clásico'
-              : 'Constructor Detallado de Propuestas APU e Informes PDF'}
-          </button>
+              ? 'Administración Tributaria SENIAT v3.0'
+              : 'Gestión Comercial y Rentabilidad v3.0'}
+          </span>
         </div>
-      </div>
+      </Tabs>
 
-      {vista === 'MAESTRO_V3' ? (
-        <MasterBudgetsV3Panel {...props} modoInicial={esFiscal ? 'FISCAL' : 'COMERCIAL'} />
+      {activeTab === 'cartera' ? (
+        <MasterBudgetsV3Panel
+          {...props}
+          modoInicial={esFiscal ? 'FISCAL' : 'COMERCIAL'}
+        />
       ) : (
-        <BudgetsPortal {...props} />
+        <Suspense
+          fallback={
+            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+              <Skeleton className="h-6 w-64" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-24 w-full" />
+              </div>
+            </div>
+          }
+        >
+          <BudgetsPortal {...props} />
+        </Suspense>
       )}
     </div>
   );

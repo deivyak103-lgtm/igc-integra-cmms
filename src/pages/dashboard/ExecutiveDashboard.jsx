@@ -1,12 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../../config/firebase';
 import { collection, getDocs, deleteDoc, doc } from 'firebase/firestore';
-import * as XLSX from 'xlsx';
+import { toast } from 'sonner';
+import { hoyCaracasISO } from '../../domain/finance/treasuryMath.js';
+import { exportSheetsToExcel } from '../../shared/lib/exportExcel';
 import {
   getTreasuryData,
   saveTreasuryData,
-  resetTreasuryToZero,
-  resetAllFinancialAndKardexToZero,
   ejecutarMovimientoEnTesoreria,
   revertirMovimientoTesoreria,
   getBudgets,
@@ -626,35 +626,6 @@ export default function ExecutiveDashboard({
     mostrarAlerta(`🗑️ Movimiento eliminado y saldo revertido en "${mov.cuentaNombre}".`);
   };
 
-  // Reiniciar Tesorería, Ingresos ($4,850), CxC, CxP ($480), Costos y Kardex ($1,518) a $0.00 en 1 clic
-  const manejarReinicioTesoreriaACero = async () => {
-    if (
-      !window.confirm(
-        '⚠️ ¿Deseas reiniciar TODAS las Finanzas (Ingresos, CxC, CxP, Gastos, Kardex y todos los saldos de Tesorería) a $0.00 absoluto?'
-      )
-    ) {
-      return;
-    }
-
-    const limpio = await resetAllFinancialAndKardexToZero();
-    setTesoreria(limpio);
-    setPresupuestos([]);
-    setTransacciones([]);
-    setInventarioKardex({ items: [], totalItemsCount: 0, valorTotalAlmacenUSD: 0 });
-    setNuevoSaldoCajaUSD(0);
-
-    await ejecutarLogAuditoria({
-      modulo: 'Módulo 1 - Finanzas y Tesorería Multi-Caja',
-      tipoRegistro: 'Reinicio General Financiero a Cero',
-      codigo: 'RESET-FINANZAS-TOTAL',
-      nombre: 'Ingresos, CxC, CxP, Kardex, Cajas, Custodias y Bancos',
-      detalle: 'Se reiniciaron todos los indicadores financieros, Kardex y saldos de tesorería a 0.00'
-    });
-
-    await cargarTodoElTablero();
-    mostrarAlerta('✅ Todas las tarjetas financieras, Kardex y saldos de Tesorería quedaron en $0.00.');
-  };
-
   // Eliminar un Presupuesto / Ingreso (como los $4,850.00) desde el Modal de Auditoría Drill-Down
   const eliminarPresupuestoDesdeDrillDown = async (bud) => {
     if (
@@ -999,64 +970,133 @@ export default function ExecutiveDashboard({
     );
   };
 
-  const exportarTesoreriaExcel = () => {
-    const wb = XLSX.utils.book_new();
+  const exportarTesoreriaExcel = async () => {
+    try {
+      const resumenCajas = [
+        {
+          Categoria: 'Caja Principal Efectivo USD (Total Consolidado)',
+          Titular_Detalle: 'Suma de Custodia + Digital + Bancos Bs',
+          Moneda: 'USD',
+          Saldo: saldoTotalCajaUSD
+        },
+        {
+          Categoria: 'Caja Principal - Base Mínima Intocable',
+          Titular_Detalle: 'Reserva Estratégica Protegida',
+          Moneda: 'USD',
+          Saldo: baseMinimaReservaUSD
+        },
+        {
+          Categoria: 'Caja Principal - Efectivo Libre Disponible',
+          Titular_Detalle: 'Disponible para Reinversión y Gastos',
+          Moneda: 'USD',
+          Saldo: efectivoLibreCajaUSD
+        },
+        {
+          Categoria: 'Capital en Materiales, Repuestos y Herramientas (Kardex)',
+          Titular_Detalle: `${inventarioKardex.totalItemsCount} renglones en almacén`,
+          Moneda: 'USD',
+          Saldo: inventarioKardex.valorTotalAlmacenUSD
+        },
+        ...(tesoreria?.accionistas || []).map((a) => ({
+          Categoria: 'Efectivo en Custodia de Accionista',
+          Titular_Detalle: `${a.nombre} (${a.cargo})`,
+          Moneda: 'USD',
+          Saldo: Number(a.saldoCustodiaUSD || 0)
+        })),
+        ...(tesoreria?.plataformasUSD || []).map((p) => ({
+          Categoria: 'Plataforma Electrónica USD',
+          Titular_Detalle: `${p.nombre} (${p.tipo})`,
+          Moneda: 'USD',
+          Saldo: Number(p.saldoUSD || 0)
+        })),
+        ...(tesoreria?.bancosNacionalesBs || []).map((b) => ({
+          Categoria: 'Banco Nacional en Bolívares',
+          Titular_Detalle: `${b.nombre} (${b.numeroCuenta})`,
+          Moneda: 'BS',
+          Saldo: Number(b.saldoActualBs || 0)
+        }))
+      ];
 
-    const resumenCajas = [
-      {
-        Categoria: 'Caja Principal Efectivo USD (Total Consolidado)',
-        Titular_Detalle: 'Suma de Custodia + Digital + Bancos Bs',
-        Moneda: 'USD',
-        Saldo: saldoTotalCajaUSD
-      },
-      {
-        Categoria: 'Caja Principal - Base Mínima Intocable',
-        Titular_Detalle: 'Reserva Estratégica Protegida',
-        Moneda: 'USD',
-        Saldo: baseMinimaReservaUSD
-      },
-      {
-        Categoria: 'Caja Principal - Efectivo Libre Disponible',
-        Titular_Detalle: 'Disponible para Reinversión y Gastos',
-        Moneda: 'USD',
-        Saldo: efectivoLibreCajaUSD
-      },
-      {
-        Categoria: 'Capital en Materiales, Repuestos y Herramientas (Kardex)',
-        Titular_Detalle: `${inventarioKardex.totalItemsCount} renglones en almacén`,
-        Moneda: 'USD',
-        Saldo: inventarioKardex.valorTotalAlmacenUSD
-      },
-      ...(tesoreria?.accionistas || []).map((a) => ({
-        Categoria: 'Efectivo en Custodia de Accionista',
-        Titular_Detalle: `${a.nombre} (${a.cargo})`,
-        Moneda: 'USD',
-        Saldo: Number(a.saldoCustodiaUSD || 0)
-      })),
-      ...(tesoreria?.plataformasUSD || []).map((p) => ({
-        Categoria: 'Plataforma Electrónica USD',
-        Titular_Detalle: `${p.nombre} (${p.tipo})`,
-        Moneda: 'USD',
-        Saldo: Number(p.saldoUSD || 0)
-      })),
-      ...(tesoreria?.bancosNacionalesBs || []).map((b) => ({
-        Categoria: 'Banco Nacional en Bolívares',
-        Titular_Detalle: `${b.nombre} (${b.numeroCuenta})`,
-        Moneda: 'BS',
-        Saldo: Number(b.saldoActualBs || 0)
-      }))
-    ];
+      const bitacoraRaw = Array.isArray(tesoreria?.bitacoraMovimientos)
+        ? tesoreria.bitacoraMovimientos
+        : [];
 
-    const wsResumen = XLSX.utils.json_to_sheet(resumenCajas);
-    XLSX.utils.book_append_sheet(wb, wsResumen, 'Resumen_Tesoreria');
+      const construirHojaDinamica = (nombreHoja, filasOriginales, filaVaciaFallback) => {
+        const filasBase =
+          Array.isArray(filasOriginales) && filasOriginales.length > 0
+            ? filasOriginales
+            : [filaVaciaFallback];
 
-    const wsMovimientos = XLSX.utils.json_to_sheet(tesoreria?.bitacoraMovimientos || []);
-    XLSX.utils.book_append_sheet(wb, wsMovimientos, 'Bitacora_Movimientos');
+        const clavesSet = new Set();
+        filasBase.forEach((fila) => {
+          if (fila && typeof fila === 'object') {
+            Object.keys(fila).forEach((clave) => clavesSet.add(clave));
+          }
+        });
 
-    XLSX.writeFile(
-      wb,
-      `TESORERIA_CONSOLIDADA_IGC_INTEGRA_${new Date().toISOString().slice(0, 10)}.xlsx`
-    );
+        const claves =
+          clavesSet.size > 0 ? Array.from(clavesSet) : Object.keys(filaVaciaFallback);
+
+        const rows = filasBase.map((fila) => {
+          const normalizada = {};
+          claves.forEach((clave) => {
+            const val = fila?.[clave];
+            if (val === undefined || val === null) {
+              normalizada[clave] = '';
+            } else if (typeof val === 'object' && !(val instanceof Date)) {
+              normalizada[clave] = JSON.stringify(val);
+            } else {
+              normalizada[clave] = val;
+            }
+          });
+          return normalizada;
+        });
+
+        const columns = claves.map((clave) => {
+          const maxLen = rows.reduce((acc, r) => {
+            const texto = r[clave] === null || r[clave] === undefined ? '' : String(r[clave]);
+            return Math.max(acc, texto.length);
+          }, clave.length);
+
+          return {
+            header: clave,
+            key: clave,
+            width: Math.min(44, Math.max(16, maxLen + 4)),
+            ...(/saldo|monto|usd|bs|ves|total|tasa/i.test(clave) ? { numFmt: '#,##0.00' } : {})
+          };
+        });
+
+        return {
+          name: nombreHoja,
+          columns,
+          rows
+        };
+      };
+
+      const hojaResumen = construirHojaDinamica('Resumen_Tesoreria', resumenCajas, {
+        Categoria: 'Sin registros de tesorería',
+        Titular_Detalle: '-',
+        Moneda: 'USD',
+        Saldo: 0
+      });
+
+      const hojaMovimientos = construirHojaDinamica('Bitacora_Movimientos', bitacoraRaw, {
+        Fecha: hoyCaracasISO(),
+        Estado: 'Sin movimientos registrados en bitácora'
+      });
+
+      await exportSheetsToExcel(
+        `TESORERIA_CONSOLIDADA_IGC_INTEGRA_${hoyCaracasISO()}.xlsx`,
+        [hojaResumen, hojaMovimientos]
+      );
+      toast.success('Reporte consolidado de tesorería exportado a Excel.');
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo exportar la tesorería consolidada a Excel.'
+      );
+    }
   };
 
   // ============================================================================
@@ -1517,28 +1557,6 @@ export default function ExecutiveDashboard({
           >
             <FileSpreadsheet size={15} /> Exportar Tesorería (.xlsx)
           </button>
-
-          {esCEO && (
-            <button
-              onClick={manejarReinicioTesoreriaACero}
-              style={{
-                padding: '10px 12px',
-                backgroundColor: '#dc2626',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '10px',
-                fontSize: '12px',
-                fontWeight: '800',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-              title="Reiniciar todos los saldos, ingresos, CxP, Kardex y tesorería a 0.00"
-            >
-              <Trash2 size={14} /> Tesorería y Finanzas a 0
-            </button>
-          )}
 
           <button
             onClick={cargarTodoElTablero}

@@ -1,0 +1,38 @@
+rules_version = '2';
+
+// ============================================================================
+// IGC INTEGRA, C.A. (RIF: J-507899632) — CLOUD STORAGE SECURITY RULES (BORRADOR)
+// Proyecto Firebase: igc-integra-cmms
+// ============================================================================
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAllowedAttachment() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType != null &&
+        (
+          request.resource.contentType.matches('image/.*') ||
+          request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    // Evidencias técnicas, fotos de activos y documentos PDF corporativos
+    match /igc_uploads/{allPaths=**} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isAllowedAttachment();
+      allow delete: if false;
+    }
+
+    // Catch-all Zero-Trust: denegar todo lo demás por defecto (incluye escrituras > 5 MB o tipos no permitidos)
+    match /{allPaths=**} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isAllowedAttachment();
+      allow delete: if false;
+    }
+  }
+}
